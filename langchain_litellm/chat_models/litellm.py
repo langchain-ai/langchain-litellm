@@ -1727,8 +1727,10 @@ class ChatLiteLLM(BaseChatModel):
     Each call sends the id of the latest ``AIMessage`` whose ``response_metadata``
     holds a Responses API id (``resp_...``) as ``previous_response_id``, with only
     the turns after that message, through litellm's Responses API. String system
-    messages go again as instructions, since the server never carries those over. A
-    caller's own ``previous_response_id`` leaves the history as given.
+    messages go again as instructions, since the server never carries instructions
+    over. From 1.110.2, litellm first lists the chain's stored input and strips any
+    system prompt stored there from the instructions. A caller's own
+    ``previous_response_id`` leaves the history as given.
 
     Set it on the model: a per-call or ``model_kwargs`` value raises ``ValueError``,
     as do ``store=False`` and any fallback, since a fallback may answer from a store
