@@ -2155,17 +2155,32 @@ def test_router_combine_llm_outputs_sums_nested_token_details() -> None:
     assert combined["token_usage"]["prompt_tokens_details"] == {"cached_tokens": 10}
 
 
-def test_router_combine_llm_outputs_tolerates_none_details() -> None:
-    """A `None` detail on one response does not erase what another response supplied."""
+@pytest.mark.parametrize("none_first", [False, True], ids=["none-last", "none-first"])
+def test_router_combine_llm_outputs_tolerates_none_details(none_first: bool) -> None:
+    """A `None` on one response keeps the count or detail object another supplied."""
     llm = ChatLiteLLMRouter(router=make_router())
-    combined = llm._combine_llm_outputs(
-        [
-            {"token_usage": {"prompt_tokens": 3, "completion_tokens_details": None}},
-            {"token_usage": {"prompt_tokens": 4, "completion_tokens_details": None}},
-        ]
-    )
-    assert combined["token_usage"]["prompt_tokens"] == 7
-    assert combined["token_usage"]["completion_tokens_details"] is None
+    outputs: list[dict[str, Any] | None] = [
+        {
+            "token_usage": {
+                "prompt_tokens": 3,
+                "prompt_tokens_details": {"cached_tokens": 2, "audio_tokens": None},
+                "completion_tokens_details": {"reasoning_tokens": 1},
+            }
+        },
+        {
+            "token_usage": {
+                "prompt_tokens": 4,
+                "prompt_tokens_details": {"cached_tokens": None, "audio_tokens": None},
+                "completion_tokens_details": None,
+            }
+        },
+    ]
+    combined = llm._combine_llm_outputs(outputs[::-1] if none_first else outputs)
+    assert combined["token_usage"] == {
+        "prompt_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 2, "audio_tokens": None},
+        "completion_tokens_details": {"reasoning_tokens": 1},
+    }
 
 
 def test_router_combine_llm_outputs_handles_disagreeing_detail_shapes() -> None:
