@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -462,12 +463,16 @@ def _issuer_digest(issuer: str) -> str:
     ).hex()
 
 
-def _responses_api_gap(model: str, provider: str) -> str | None:
+def _responses_api_gap(
+    model: str, provider: str, model_info: Mapping[str, Any] | None = None
+) -> str | None:
     """Why litellm does not send ``model``, as ``get_llm_provider`` names it for
     ``provider``, to that provider's Responses API, or None when it does.
 
     Whether litellm bridges a name hangs on its model map, and a provider without a
     Responses API is answered over its chat API instead, so litellm is asked both.
+    ``model_info`` is a Router deployment's own. litellm 1.109 and later route that
+    deployment by the ``mode`` it sets; earlier ones write the mode into the model map.
     """
     # litellm 1.102 and later answer a name that asks for Chat Completions there, even
     # when told to route every OpenAI call to the Responses API.
@@ -478,9 +483,13 @@ def _responses_api_gap(model: str, provider: str) -> str | None:
     )
     if config is None:
         return f"litellm has no Responses API for provider {provider!r}"
-    bridge, sent = litellm.main.responses_api_bridge_check(
-        model=model, custom_llm_provider=provider
+    check = litellm.main.responses_api_bridge_check
+    # Only a litellm that routes a deployment by its own model_info takes it.
+    takes_model_info = "deployment_model_info" in inspect.signature(check).parameters
+    pinned: dict[str, Any] = (
+        {"deployment_model_info": model_info} if takes_model_info else {}
     )
+    bridge, sent = check(model=model, custom_llm_provider=provider, **pinned)
     if bridge.get("mode") != "responses":
         return "litellm sends it to Chat Completions"
     # The bridge drops 'responses/' before litellm reads the name, so a routed
@@ -1069,6 +1078,38 @@ def _refuses_forced_tools(model: str | None, custom_llm_provider: str | None) ->
     if bare and prefix in litellm.provider_list:
         names.append(bare)
     return any(AnthropicModelInfo.forced_tool_use_unsupported(n) for n in names)
+
+
+def _force_named_built_in_tools(
+    tool_choice: dict[str, Any] | str | bool | None, tools: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, Any] | str | bool | None]:
+    """Return the tools and choice that force the bound built-in tools a choice names.
+
+    litellm refuses a choice such as ``{"type": "web_search"}``, so only the named tools
+    go, with ``"required"``. A choice names one by its type and, for an MCP server, its
+    label. A tool with a name is chosen by that name, so it never counts here, and any
+    other choice comes back as given, beside every tool.
+    """
+    named: dict[str, Any]
+    if isinstance(tool_choice, str):
+        # A tool's name outranks a built-in tool's type.
+        if any(tool.get("function", tool).get("name") == tool_choice for tool in tools):
+            return tools, tool_choice
+        named = {"type": tool_choice}
+    elif isinstance(tool_choice, dict) and "type" in tool_choice:
+        named = tool_choice
+    else:
+        return tools, tool_choice
+
+    chosen = [
+        tool
+        for tool in tools
+        if tool.get("type") != "function"
+        and "name" not in tool
+        and named.items()
+        <= {key: tool[key] for key in ("type", "server_label") if key in tool}.items()
+    ]
+    return (chosen, "required") if chosen else (tools, tool_choice)
 
 
 class ChatLiteLLMException(Exception):
@@ -1677,16 +1718,19 @@ class ChatLiteLLM(BaseChatModel):
     the ones that issued it, since only there can it be decrypted. Ask for the
     content with ``model_kwargs={"extra_body": {"include":
     ["reasoning.encrypted_content"]}}``, adding ``"store": False`` for stateless
-    turns. litellm keeps only the last item of a reply it does not stream, and calls
-    it routes to the Responses API on its own keep none."""
+    turns. Of a reply it does not stream, litellm before 1.109 keeps only the last
+    item, as later releases still do for every provider but OpenAI. Calls litellm
+    routes to the Responses API on its own keep none."""
     use_previous_response_id: bool = False
     """Chain Responses API calls through the latest stored response.
 
     Each call sends the id of the latest ``AIMessage`` whose ``response_metadata``
     holds a Responses API id (``resp_...``) as ``previous_response_id``, with only
     the turns after that message, through litellm's Responses API. String system
-    messages go again as instructions, since the server never carries those over. A
-    caller's own ``previous_response_id`` leaves the history as given.
+    messages go again as instructions, since the server never carries instructions
+    over. From 1.110.2, litellm first lists the chain's stored input and strips any
+    system prompt stored there from the instructions. A caller's own
+    ``previous_response_id`` leaves the history as given.
 
     Set it on the model: a per-call or ``model_kwargs`` value raises ``ValueError``,
     as do ``store=False`` and any fallback, since a fallback may answer from a store
@@ -2552,9 +2596,10 @@ class ChatLiteLLM(BaseChatModel):
                 models, callables, and BaseTools will be automatically converted to
                 their schema dictionary representation.
             tool_choice: Controls tool-calling behavior. Options are:
-                - str of the form ``"<<tool_name>>"``: calls <<tool_name>>, which
-                must be a bound function tool. The keywords below win over a tool
-                of the same name.
+                - str of the form ``"<<tool_name>>"``: calls <<tool_name>>, a bound
+                function tool or, failing that, a bound built-in tool by its type,
+                such as ``"web_search"``. The keywords below win over a tool of the
+                same name.
                 - ``"auto"``:
                     automatically selects a tool (including no tool).
                 - ``"none"``:
@@ -2563,14 +2608,33 @@ class ChatLiteLLM(BaseChatModel):
                     forces at least one tool to be called.
                 - dict of the form:
                 ``{"type": "function", "function": {"name": <<tool_name>>}}``,
-                which must name a bound function tool; any other dict goes to litellm
-                as is.
+                which must name a bound function tool. A dict matching a bound
+                built-in tool, such as ``{"type": "web_search"}`` or
+                ``{"type": "mcp", "server_label": <<label>>}``, calls it. Any other
+                dict goes to litellm as is.
                 - ``False`` or ``None``: no effect
+
+                litellm refuses a choice naming a built-in tool, so naming one sends
+                only the tools it names, with ``"required"``: the other bound tools sit
+                out that call.
+
+                A forced choice becomes ``"auto"``, with a warning, where it would be
+                refused: on a model litellm marks as refusing any forced tool, and on
+                Claude beside manual thinking set before binding, not at invoke time.
+                ``ChatLiteLLMRouter`` also checks the deployments a call reaches
+                through ``model_group_alias``, a wildcard or the Router's own
+                fallbacks, so one refusing fallback makes every call ``"auto"``,
+                including the calls its own group serves. The client cannot see a
+                LiteLLM proxy's deployments, so pass ``"auto"`` to a proxied Claude
+                model with manual thinking.
             **kwargs: Any additional parameters to pass to the
                 :class:`~langchain_core.runnables.Runnable` constructor.
         """
 
         formatted_tools = [convert_to_openai_tool(tool) for tool in tools]
+        formatted_tools, tool_choice = _force_named_built_in_tools(
+            tool_choice, formatted_tools
+        )
 
         # Robustly handle tool_choice='any' or True for ALL providers.
         # Many providers (Gemini, Vertex, etc.) via LiteLLM reject "any" but accept "required".

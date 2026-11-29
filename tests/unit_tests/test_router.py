@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import warnings
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
@@ -12,16 +13,19 @@ import litellm
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from litellm.types.utils import CredentialItem
+from litellm.utils import Usage
 
 from langchain_litellm._version import __version__
 from langchain_litellm.chat_models import ChatLiteLLMRouter
 from langchain_litellm.chat_models.litellm_router import _deployment_metadata
 from tests.utils import (
+    NO_EFFORT_RULE,
     OPUS_4_7_THINKS_ADAPTIVELY,
     chat_completion_events,
     chat_completion_reply,
     function_call_item,
     gemini_reply,
+    keep_litellm_effort_rule,
     make_router,
     message_item,
     responses_api_events,
@@ -982,6 +986,147 @@ def test_router_downgrades_a_forced_choice_for_a_deployment_aliased_to_claude(
     assert "incompatible with thinking" in caplog.text
 
 
+def _grouped_router(**options: Any) -> litellm.Router:
+    groups: dict[str, dict[str, Any]] = {
+        "a": {"model": "anthropic/claude-haiku-4-5"},
+        "b": {"model": "openai/gpt-4o-mini"},
+        "c": {"model": "anthropic/claude-sonnet-4-5", **_THINKING},
+        "opus": {"model": "anthropic/claude-opus-5-5"},
+    }
+    return litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {**params, "api_key": "k"}}
+            for name, params in groups.items()
+        ],
+        **options,
+    )
+
+
+def _thinking_wildcard() -> dict[str, Any]:
+    return {
+        "model_name": "anthropic/*",
+        "litellm_params": {"model": "anthropic/*", "api_key": "k", **_THINKING},
+    }
+
+
+@pytest.mark.parametrize(
+    ("router", "model"),
+    [
+        (lambda: _grouped_router(model_group_alias={"fast": "c"}), "fast"),
+        (
+            lambda: _grouped_router(
+                model_group_alias={"fast": {"model": "c", "hidden": True}}
+            ),
+            "fast",
+        ),
+        (
+            lambda: litellm.Router(model_list=[_thinking_wildcard()]),
+            "anthropic/claude-sonnet-4-5",
+        ),
+        (lambda: _grouped_router(fallbacks=[{"b": ["c"]}]), "b"),
+        (lambda: _grouped_router(fallbacks=[{"*": ["c"]}]), "a"),
+        (lambda: _grouped_router(fallbacks=[{"a": [{"model": "c"}]}]), "a"),
+        (lambda: _grouped_router(fallbacks=[{"a": ["b"]}, {"b": ["c"]}]), "a"),
+        (
+            lambda: _grouped_router(
+                model_group_alias={"fast": "c"}, fallbacks=[{"b": ["fast"]}]
+            ),
+            "b",
+        ),
+        (lambda: _grouped_router(context_window_fallbacks=[{"a": ["c"]}]), "a"),
+        (lambda: _grouped_router(content_policy_fallbacks=[{"a": ["c"]}]), "a"),
+    ],
+    ids=[
+        "model-group-alias",
+        "hidden-model-group-alias",
+        "wildcard",
+        "fallback",
+        "generic-fallback",
+        "fallback-entry",
+        "fallback-of-a-fallback",
+        "fallback-to-an-alias",
+        "context-window-fallback",
+        "content-policy-fallback",
+    ],
+)
+def test_router_downgrades_a_forced_choice_for_a_thinking_deployment_a_call_reaches(
+    router: Callable[[], litellm.Router],
+    model: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Router resolves the called group, and may retry the call on its fallbacks."""
+    llm = ChatLiteLLMRouter(router=router(), model=model)
+
+    with caplog.at_level(
+        logging.WARNING, logger="langchain_litellm.chat_models.litellm"
+    ):
+        bound = llm.bind_tools([_LOOKUP], tool_choice="required")
+
+    assert bound.kwargs["tool_choice"] == "auto"  # type: ignore[attr-defined]
+    assert "incompatible with thinking" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("router", "model"),
+    [
+        (lambda: _grouped_router(fallbacks=[{"b": ["c"]}]), "a"),
+        (
+            lambda: _grouped_router(
+                model_group_alias={"fast": "b"}, fallbacks=[{"b": ["c"]}]
+            ),
+            "fast",
+        ),
+        (lambda: _grouped_router(fallbacks=[{"a": [{"temperature": 0}]}]), "a"),
+        (
+            lambda: litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "anthropic/claude-sonnet-4-5",
+                        "litellm_params": {
+                            "model": "anthropic/claude-sonnet-4-5",
+                            "api_key": "k",
+                        },
+                    },
+                    _thinking_wildcard(),
+                ]
+            ),
+            "anthropic/claude-sonnet-4-5",
+        ),
+    ],
+    ids=[
+        "chain-of-another-group",
+        "chain-of-the-alias-target",
+        "fallback-entry-without-a-model",
+        "group-shadowing-a-wildcard",
+    ],
+)
+def test_router_keeps_a_forced_choice_for_a_thinking_deployment_no_call_reaches(
+    router: Callable[[], litellm.Router], model: str
+) -> None:
+    """litellm follows only the called name's own or generic chain, retries the
+    group itself for an entry naming no model, and serves a wildcard only to a
+    name no group has."""
+    llm = ChatLiteLLMRouter(router=router(), model=model)
+
+    bound = llm.bind_tools([_LOOKUP], tool_choice="required")
+
+    assert bound.kwargs["tool_choice"] == "required"  # type: ignore[attr-defined]
+
+
+def test_router_checks_a_name_without_a_group_as_a_model_beside_fallbacks() -> None:
+    """No group has the name, so the Router serves it from the deployment of that
+    model before any fallback."""
+    llm = ChatLiteLLMRouter(
+        router=_grouped_router(fallbacks=[{"*": ["b"]}]),
+        model="anthropic/claude-sonnet-4-5",
+        model_kwargs=_THINKING,
+    )
+
+    bound = llm.bind_tools([_LOOKUP], tool_choice="required")
+
+    assert bound.kwargs["tool_choice"] == "auto"  # type: ignore[attr-defined]
+
+
 def test_router_keeps_a_forced_choice_no_claude_deployment_refuses() -> None:
     """Only a Claude deployment with manual thinking refuses the forced tool."""
     router = litellm.Router(
@@ -1028,16 +1173,6 @@ def test_router_keeps_a_forced_choice_a_deployment_sends_beside_adaptive_thinkin
     assert bound.kwargs["tool_choice"] == "required"  # type: ignore[attr-defined]
 
 
-# Newer litellm Routers drop a deployment's thinking under a request's reasoning_effort.
-_REQUEST_EFFORT_REPLACES_DEPLOYMENT_THINKING = hasattr(
-    litellm.Router, "_deployment_params_with_request_reasoning_override"
-)
-
-
-@pytest.mark.skipif(
-    not _REQUEST_EFFORT_REPLACES_DEPLOYMENT_THINKING,
-    reason="this litellm's Router sends both",
-)
 def test_router_keeps_a_forced_choice_when_a_request_effort_replaces_thinking() -> None:
     """The deployment's manual thinking is dropped, and effort on Sonnet 4.6 is adaptive."""
     router = _claude_router("anthropic/claude-sonnet-4-6", deployment=_THINKING)
@@ -1046,6 +1181,85 @@ def test_router_keeps_a_forced_choice_when_a_request_effort_replaces_thinking() 
     bound = llm.bind_tools([_LOOKUP], tool_choice="required")
 
     assert bound.kwargs["tool_choice"] == "required"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("where", "tool_choice", "warned"),
+    [
+        ("router", "required", False),
+        ("rust-core", "required", False),
+        ("nowhere", "auto", True),
+    ],
+)
+def test_router_finds_litellms_effort_rule_wherever_litellm_keeps_it(
+    monkeypatch: pytest.MonkeyPatch, where: str, tool_choice: str, warned: bool
+) -> None:
+    """The call's effort drops the deployment's manual thinking wherever litellm keeps
+    that rule. With no rule found, the thinking counts and a warning says why."""
+    keep_litellm_effort_rule(monkeypatch, where)
+    router = _claude_router("anthropic/claude-sonnet-4-6", deployment=_THINKING)
+    llm = ChatLiteLLMRouter(router=router, model_kwargs={"reasoning_effort": "high"})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        bound = llm.bind_tools([_LOOKUP], tool_choice="required")
+
+    assert bound.kwargs["tool_choice"] == tool_choice  # type: ignore[attr-defined]
+    assert (NO_EFFORT_RULE in {str(warning.message) for warning in caught}) is warned
+
+
+def test_router_downgrades_for_a_router_without_default_params() -> None:
+    """The downgrade reads a Router's defaults as replay does, where it has them."""
+
+    class Deployments:
+        def __init__(self) -> None:
+            self.model_list = [
+                {
+                    "model_name": "claude",
+                    "litellm_params": {
+                        "model": "anthropic/claude-sonnet-4-5",
+                        "api_key": "k",
+                        **_THINKING,
+                    },
+                }
+            ]
+
+        def get_model_list(self, model_name: str) -> list[dict[str, Any]]:
+            return [e for e in self.model_list if e["model_name"] == model_name]
+
+    bound = ChatLiteLLMRouter(router=Deployments()).bind_tools(
+        [_LOOKUP], tool_choice="required"
+    )
+
+    assert bound.kwargs["tool_choice"] == "auto"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("defaults", "bind_kwargs"),
+    [
+        (None, {**_THINKING, "reasoning_effort": "high"}),
+        (dict(_THINKING), {"reasoning_effort": "high"}),
+    ],
+    ids=["bound-thinking", "router-default-thinking"],
+)
+def test_router_downgrades_a_forced_choice_for_thinking_a_call_effort_leaves(
+    defaults: dict[str, Any] | None,
+    bind_kwargs: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """litellm drops only the deployment's own thinking for the call's effort, so a
+    bound or default one still goes out beside it, as manual thinking."""
+    router = _claude_router("anthropic/claude-sonnet-4-6", defaults=defaults)
+
+    with caplog.at_level(
+        logging.WARNING, logger="langchain_litellm.chat_models.litellm"
+    ):
+        bound = ChatLiteLLMRouter(router=router).bind_tools(
+            [_LOOKUP], tool_choice="required", **bind_kwargs
+        )
+
+    assert bound.kwargs["tool_choice"] == "auto"  # type: ignore[attr-defined]
+    assert "incompatible with thinking" in caplog.text
 
 
 def test_router_structured_output_stops_forcing_for_a_thinking_deployment() -> None:
@@ -1077,6 +1291,29 @@ def test_router_downgrades_a_forced_choice_for_a_deployment_that_refuses_it(
         ]
     )
     llm = ChatLiteLLMRouter(router=router, model_name="assistant")
+
+    with caplog.at_level(
+        logging.WARNING, logger="langchain_litellm.chat_models.litellm"
+    ):
+        bound = llm.bind_tools([_LOOKUP], tool_choice="required")
+
+    assert bound.kwargs["tool_choice"] == "auto"  # type: ignore[attr-defined]
+    assert "unsupported by this model" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("options", "model"),
+    [
+        ({"model_group_alias": {"fast": "opus"}}, "fast"),
+        ({"fallbacks": [{"b": ["opus"]}]}, "b"),
+    ],
+    ids=["model-group-alias", "fallback"],
+)
+def test_router_downgrades_a_forced_choice_a_reached_deployment_refuses(
+    options: dict[str, Any], model: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Opus 5.5 refuses any forced tool, however the call reaches it."""
+    llm = ChatLiteLLMRouter(router=_grouped_router(**options), model=model)
 
     with caplog.at_level(
         logging.WARNING, logger="langchain_litellm.chat_models.litellm"
@@ -1895,6 +2132,126 @@ def test_router_combine_llm_outputs_accepts_a_plain_dict_usage() -> None:
         [{"token_usage": {"total_tokens": 3}, "model": "gpt-4"}]
     )
     assert combined["token_usage"]["total_tokens"] == 3
+
+
+def test_router_combine_llm_outputs_sums_nested_token_details() -> None:
+    """Two responses carrying detail objects sum; `dict += dict` used to raise."""
+    llm = ChatLiteLLMRouter(router=make_router())
+    usage = {
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+        "total_tokens": 14,
+        "prompt_tokens_details": {"cached_tokens": 5},
+    }
+    combined = llm._combine_llm_outputs(
+        [
+            {"token_usage": usage, "model": "gpt-4"},
+            {"token_usage": usage, "model": "gpt-4"},
+        ]
+    )
+    assert combined["token_usage"]["prompt_tokens"] == 20
+    assert combined["token_usage"]["completion_tokens"] == 8
+    assert combined["token_usage"]["total_tokens"] == 28
+    assert combined["token_usage"]["prompt_tokens_details"] == {"cached_tokens": 10}
+
+
+@pytest.mark.parametrize("none_first", [False, True], ids=["none-last", "none-first"])
+def test_router_combine_llm_outputs_tolerates_none_details(none_first: bool) -> None:
+    """A `None` on one response keeps the count or detail object another supplied."""
+    llm = ChatLiteLLMRouter(router=make_router())
+    outputs: list[dict[str, Any] | None] = [
+        {
+            "token_usage": {
+                "prompt_tokens": 3,
+                "prompt_tokens_details": {"cached_tokens": 2, "audio_tokens": None},
+                "completion_tokens_details": {"reasoning_tokens": 1},
+            }
+        },
+        {
+            "token_usage": {
+                "prompt_tokens": 4,
+                "prompt_tokens_details": {"cached_tokens": None, "audio_tokens": None},
+                "completion_tokens_details": None,
+            }
+        },
+    ]
+    combined = llm._combine_llm_outputs(outputs[::-1] if none_first else outputs)
+    assert combined["token_usage"] == {
+        "prompt_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 2, "audio_tokens": None},
+        "completion_tokens_details": {"reasoning_tokens": 1},
+    }
+
+
+def test_router_combine_llm_outputs_handles_disagreeing_detail_shapes() -> None:
+    """A detail object on one response and a number or `None` on another must not raise."""
+    llm = ChatLiteLLMRouter(router=make_router())
+    combined = llm._combine_llm_outputs(
+        [
+            {"token_usage": {"prompt_tokens": 1, "prompt_tokens_details": None}},
+            {
+                "token_usage": {
+                    "prompt_tokens": 2,
+                    "prompt_tokens_details": {"cached_tokens": 5},
+                }
+            },
+            {"token_usage": {"prompt_tokens": 3, "prompt_tokens_details": 5}},
+        ]
+    )
+    assert combined["token_usage"]["prompt_tokens"] == 6
+    assert combined["token_usage"]["prompt_tokens_details"] == 5
+
+
+def _usage_reply() -> dict[str, Any]:
+    """A whole Chat Completions reply whose `Usage` carries nested token details."""
+    usage = Usage(
+        prompt_tokens=10,
+        completion_tokens=4,
+        total_tokens=14,
+        prompt_tokens_details={"cached_tokens": 5},
+    )
+    return chat_completion_reply("ok", usage=usage.model_dump())
+
+
+def test_router_generate_aggregates_nested_usage() -> None:
+    """The public sync generation path aggregates nested usage instead of raising."""
+    llm = ChatLiteLLMRouter(router=make_router())
+    reply = _usage_reply()
+    with patch.object(llm.router, "completion", return_value=reply):
+        result = llm.generate([[HumanMessage("first")], [HumanMessage("second")]])
+    assert len(result.generations) == 2
+    assert result.llm_output is not None
+    assert result.llm_output["token_usage"]["prompt_tokens"] == 20
+    assert result.llm_output["token_usage"]["completion_tokens"] == 8
+    assert result.llm_output["token_usage"]["total_tokens"] == 28
+    # `Usage.model_dump()` fills every detail key, so only the populated one is asserted.
+    assert (
+        result.llm_output["token_usage"]["prompt_tokens_details"]["cached_tokens"] == 10
+    )
+
+
+@pytest.mark.asyncio
+async def test_router_agenerate_aggregates_nested_usage() -> None:
+    """The public async generation path aggregates nested usage too."""
+    llm = ChatLiteLLMRouter(router=make_router())
+    reply = _usage_reply()
+
+    async def _acompletion(**kwargs: Any) -> Any:
+        return reply
+
+    with patch.object(llm.router, "acompletion", side_effect=_acompletion):
+        result = await llm.agenerate(
+            [[HumanMessage("first")], [HumanMessage("second")]]
+        )
+    assert len(result.generations) == 2
+    assert result.llm_output is not None
+    assert result.llm_output["token_usage"]["prompt_tokens"] == 20
+    assert result.llm_output["token_usage"]["completion_tokens"] == 8
+    assert result.llm_output["token_usage"]["total_tokens"] == 28
+    # `Usage.model_dump()` fills every detail key, so only the populated one is asserted.
+    assert (
+        result.llm_output["token_usage"]["prompt_tokens_details"]["cached_tokens"] == 10
+    )
 
 
 @pytest.mark.parametrize("method", ["stream", "astream"])

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import warnings
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -31,6 +32,7 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import Tool
 from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function
+from openai.types.responses import ResponseItemList
 from pydantic import BaseModel, ValidationError
 
 # first-party
@@ -47,6 +49,8 @@ from langchain_litellm.chat_models.litellm import (
     _stream_cost_metadata,
 )
 from tests.utils import (
+    BRIDGES_EVERY_ROUTED_NAME,
+    DROPS_STORED_INSTRUCTIONS,
     OPUS_4_7_THINKS_ADAPTIVELY,
     chat_completion_events,
     chat_completion_reply,
@@ -1007,6 +1011,38 @@ def test_use_previous_response_id_flag_off_keeps_history() -> None:
     assert chained_id is None
 
 
+def _chaining_llm(kind: str) -> ChatLiteLLM:
+    """A model, or a Router over one OpenAI deployment, that chains its calls."""
+    if kind == "model":
+        return ChatLiteLLM(
+            model="gpt-4o-mini", api_key="k", use_previous_response_id=True
+        )
+    return ChatLiteLLMRouter(
+        router=litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-4o-mini",
+                    "litellm_params": {
+                        "model": "openai/responses/gpt-4o-mini",
+                        "api_key": "k",
+                    },
+                }
+            ]
+        ),
+        use_previous_response_id=True,
+    )
+
+
+def _posted_to_responses(requests: list[httpx.Request]) -> dict[str, Any]:
+    """The body of the one POST to the Responses API, beside any GET litellm sends."""
+    (posted,) = [
+        request
+        for request in requests
+        if request.method == "POST" and request.url.path.endswith("/responses")
+    ]
+    return json.loads(posted.content)
+
+
 @pytest.mark.parametrize("kind", ["model", "router"])
 @pytest.mark.parametrize(
     "system", [SystemMessage("Rules"), ChatMessage(role="system", content="Rules")]
@@ -1016,27 +1052,8 @@ def test_use_previous_response_id_resends_system_instructions(
 ) -> None:
     """The chained request carries the system message as instructions."""
     requests = serve_http(monkeypatch, responses_api_reply(message_item("Fine.")))
-    if kind == "model":
-        llm = ChatLiteLLM(
-            model="gpt-4o-mini", api_key="k", use_previous_response_id=True
-        )
-    else:
-        llm = ChatLiteLLMRouter(
-            router=litellm.Router(
-                model_list=[
-                    {
-                        "model_name": "gpt-4o-mini",
-                        "litellm_params": {
-                            "model": "openai/responses/gpt-4o-mini",
-                            "api_key": "k",
-                        },
-                    }
-                ]
-            ),
-            use_previous_response_id=True,
-        )
 
-    llm.invoke(
+    _chaining_llm(kind).invoke(
         [
             system,
             HumanMessage("Earlier"),
@@ -1045,8 +1062,63 @@ def test_use_previous_response_id_resends_system_instructions(
         ]
     )
 
-    payload = json.loads(requests[0].content)
+    payload = _posted_to_responses(requests)
     assert payload["instructions"] == "Rules"
+    assert payload["previous_response_id"] == "resp_previous"
+    assert [item["role"] for item in payload["input"]] == ["user"]
+
+
+@pytest.mark.skipif(
+    not DROPS_STORED_INSTRUCTIONS, reason="this litellm never lists a chain's input"
+)
+@pytest.mark.parametrize("kind", ["model", "router"])
+def test_use_previous_response_id_omits_a_system_prompt_the_chain_stored(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The chained request repeats no system prompt the chain stored as input."""
+    stored = {
+        "object": "list",
+        "data": [
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "system",
+                "content": [{"type": "input_text", "text": "Rules"}],
+            },
+            {
+                "id": "msg_2",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Earlier"}],
+            },
+        ],
+        "first_id": "msg_1",
+        "last_id": "msg_2",
+        "has_more": False,
+    }
+    ResponseItemList.model_validate(stored)
+    requests: list[httpx.Request] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=stored, request=request)
+        body = responses_api_reply(message_item("Fine."))
+        return httpx.Response(200, json=body, request=request)
+
+    serve_requests(monkeypatch, reply)
+
+    _chaining_llm(kind).invoke(
+        [
+            SystemMessage("Rules"),
+            HumanMessage("Earlier"),
+            AIMessage("A", response_metadata={"id": "resp_previous"}),
+            HumanMessage("Now"),
+        ]
+    )
+
+    payload = _posted_to_responses(requests)
+    assert "instructions" not in payload
     assert payload["previous_response_id"] == "resp_previous"
     assert [item["role"] for item in payload["input"]] == ["user"]
 
@@ -2011,6 +2083,15 @@ _FLAT_FUNCTION_TOOL = {
     "parameters": {"type": "object", "properties": {}},
     "strict": False,
 }
+_WEB_SEARCH_FUNCTION = {
+    "type": "function",
+    "function": {"name": "web_search", "parameters": {"type": "object"}},
+}
+_FILE_SEARCH_TOOL = {"type": "file_search", "vector_store_ids": ["vs_1"]}
+_DOCS_SERVER = {"type": "mcp", "server_label": "docs"}
+_WIKI_SERVER = {"type": "mcp", "server_label": "wiki"}
+_DOCS_MCP_TOOL = {**_DOCS_SERVER, "server_url": "https://example.com/docs"}
+_WIKI_MCP_TOOL = {**_WIKI_SERVER, "server_url": "https://example.com/wiki"}
 
 
 @pytest.mark.parametrize("by_name", [False, True], ids=["dict", "name"])
@@ -2020,8 +2101,19 @@ _FLAT_FUNCTION_TOOL = {
         ([_dummy_tool], "_dummy_tool"),
         ([_dummy_tool, {"type": "web_search"}], "_dummy_tool"),
         ([_FLAT_FUNCTION_TOOL], "lookup"),
+        ([_WEB_SEARCH_FUNCTION, {"type": "web_search"}], "web_search"),
+        (
+            [{**_FLAT_FUNCTION_TOOL, "name": "web_search"}, {"type": "web_search"}],
+            "web_search",
+        ),
     ],
-    ids=["function", "beside-built-in", "flat-function"],
+    ids=[
+        "function",
+        "beside-built-in",
+        "flat-function",
+        "named-like-a-built-in",
+        "flat-named-like-a-built-in",
+    ],
 )
 def test_bind_tools_forces_a_function_bound_in_any_shape(
     tools: list[Any], name: str, by_name: bool
@@ -2041,21 +2133,152 @@ def test_bind_tools_forces_a_function_bound_in_any_shape(
 @pytest.mark.parametrize(
     ("tools", "tool_choice"),
     [
-        ([_dummy_tool, {"type": "web_search"}], {"type": "web_search"}),
+        ([_dummy_tool], {"type": "web_search"}),
         ([_dummy_tool], {"type": "auto"}),
         ([_FLAT_FUNCTION_TOOL], {"type": "function", "name": "lookup"}),
+        ([_dummy_tool], {"type": "function"}),
+        ([{"type": "web_search"}], {}),
+        ([_DOCS_MCP_TOOL], _WIKI_SERVER),
+        (
+            [_dummy_tool, {"type": "web_search"}],
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {"mode": "auto", "tools": [{"type": "web_search"}]},
+            },
+        ),
     ],
-    ids=["built-in", "auto", "flat-function-choice"],
+    ids=[
+        "unbound-built-in",
+        "auto",
+        "flat-function-choice",
+        "function-type-alone",
+        "empty",
+        "another-server",
+        "allowed-tools",
+    ],
 )
 def test_bind_tools_leaves_other_dict_choices_to_litellm(
     tools: list[Any], tool_choice: dict[str, Any]
 ) -> None:
-    """Only a function choice names a tool to check; litellm accepts or refuses the rest."""
+    """Only a function choice is checked and only a choice naming a bound built-in tool
+    narrows the tools; litellm accepts or refuses the rest."""
     llm = ChatLiteLLM(model="gpt-4o-mini", api_key="fake")
 
     bound = llm.bind_tools(tools, tool_choice=tool_choice)
 
     assert bound.kwargs["tool_choice"] == tool_choice  # type: ignore[attr-defined]
+    assert len(bound.kwargs["tools"]) == len(tools)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "sent"),
+    [
+        ([_dummy_tool, {"type": "web_search"}], "web_search", [{"type": "web_search"}]),
+        (
+            [_dummy_tool, {"type": "web_search"}],
+            {"type": "web_search"},
+            [{"type": "web_search"}],
+        ),
+        ([_dummy_tool, _FILE_SEARCH_TOOL], "file_search", [_FILE_SEARCH_TOOL]),
+        ([_DOCS_MCP_TOOL], "mcp", [_DOCS_MCP_TOOL]),
+        ([_DOCS_MCP_TOOL, _WIKI_MCP_TOOL], "mcp", [_DOCS_MCP_TOOL, _WIKI_MCP_TOOL]),
+        ([_dummy_tool, _DOCS_MCP_TOOL], {"type": "mcp"}, [_DOCS_MCP_TOOL]),
+        ([_DOCS_MCP_TOOL, _WIKI_MCP_TOOL], _WIKI_SERVER, [_WIKI_MCP_TOOL]),
+    ],
+    ids=[
+        "name",
+        "dict",
+        "configured-tool",
+        "server-by-type-name",
+        "every-server-by-type-name",
+        "server-by-type-dict",
+        "server-by-label",
+    ],
+)
+def test_bind_tools_forces_a_bound_built_in_tool_by_sending_it_alone(
+    tools: list[Any], tool_choice: str | dict[str, Any], sent: list[dict[str, Any]]
+) -> None:
+    """litellm refuses a choice naming a built-in tool, so only the tools it names go,
+    whole, with "required"."""
+    llm = ChatLiteLLM(model="gpt-4o-mini", api_key="fake")
+
+    bound = llm.bind_tools(tools, tool_choice=tool_choice)
+
+    assert bound.kwargs["tools"] == sent  # type: ignore[attr-defined]
+    assert bound.kwargs["tool_choice"] == "required"  # type: ignore[attr-defined]
+
+
+def test_bind_tools_downgrades_a_forced_built_in_tool_beside_thinking() -> None:
+    """Forcing one is a "required" choice, so Claude's manual thinking downgrades it
+    the same way."""
+    llm = ChatLiteLLM(
+        model="anthropic/claude-sonnet-4-20250514",
+        api_key="fake",
+        model_kwargs=_THINKING_KWARGS,
+    )
+
+    bound = llm.bind_tools(
+        [_dummy_tool, {"type": "web_search"}], tool_choice="web_search"
+    )
+
+    assert bound.kwargs["tools"] == [{"type": "web_search"}]  # type: ignore[attr-defined]
+    assert bound.kwargs["tool_choice"] == "auto"  # type: ignore[attr-defined]
+
+
+_FORCED_REPLY = responses_api_reply(message_item("ok"))
+_FORCED_EVENTS = responses_api_events(
+    {
+        "type": "response.created",
+        "response": {**_FORCED_REPLY, "status": "in_progress"},
+    },
+    {
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "item_id": "msg_1",
+        "content_index": 0,
+        "delta": "ok",
+        "logprobs": [],
+    },
+    {"type": "response.completed", "response": _FORCED_REPLY},
+)
+
+
+@pytest.mark.parametrize(
+    "make_llm",
+    [
+        lambda: ChatLiteLLM(model="gpt-4o-mini", api_key="k", use_responses_api=True),
+        lambda: ChatLiteLLMRouter(
+            router=litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "g",
+                        "litellm_params": {
+                            "model": "openai/responses/gpt-4o-mini",
+                            "api_key": "k",
+                        },
+                    }
+                ]
+            )
+        ),
+    ],
+    ids=["ChatLiteLLM", "ChatLiteLLMRouter"],
+)
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+async def test_a_named_built_in_tool_reaches_the_responses_api_alone(
+    monkeypatch: pytest.MonkeyPatch, make_llm: Callable[[], ChatLiteLLM], method: str
+) -> None:
+    """Only that tool goes, with "required", which every litellm sends as is."""
+    requests = serve_http(monkeypatch, _FORCED_REPLY, _FORCED_EVENTS)
+    llm = make_llm().bind_tools(
+        [_dummy_tool, {"type": "web_search"}], tool_choice="web_search"
+    )
+
+    await whole_reply(llm, method)  # type: ignore[arg-type]
+
+    sent = json.loads(requests[0].content)
+    assert requests[0].url.path.endswith("/responses")
+    assert sent["tools"] == [{"type": "web_search"}]
+    assert sent["tool_choice"] == "required"
 
 
 @pytest.mark.parametrize(
@@ -2081,11 +2304,11 @@ def test_bind_tools_keeps_a_keyword_that_a_tool_is_named_after(
     ("tools", "tool_choice"),
     [
         ([_dummy_tool], "nonexistent"),
-        ([_dummy_tool, {"type": "web_search"}], "web_search"),
+        ([_dummy_tool], "web_search"),
     ],
-    ids=["typo", "built-in"],
+    ids=["typo", "unbound-built-in"],
 )
-def test_bind_tools_rejects_a_string_naming_no_bound_function(
+def test_bind_tools_rejects_a_string_naming_no_bound_tool(
     tools: list[Any], tool_choice: str
 ) -> None:
     """Providers read such a string differently, from an error to a silent drop."""
@@ -2128,6 +2351,17 @@ def test_bind_tools_rejects_a_function_choice_naming_no_bound_function(
         llm.bind_tools(
             tools, tool_choice={"type": "function", "function": {"name": name}}
         )
+
+
+def test_bind_tools_chooses_a_named_tool_only_by_its_name() -> None:
+    """A custom tool's type does not choose it, though a built-in tool's type does."""
+    llm = ChatLiteLLM(model="gpt-4o-mini", api_key="fake")
+
+    bound = llm.bind_tools([_CUSTOM_TOOL], tool_choice={"type": "custom"})
+
+    assert bound.kwargs["tool_choice"] == {"type": "custom"}  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match=re.escape("tool_choice names 'custom'")):
+        llm.bind_tools([_CUSTOM_TOOL], tool_choice="custom")
 
 
 @pytest.mark.parametrize(
@@ -4465,10 +4699,13 @@ def test_use_previous_response_id_refuses_a_deployment_id() -> None:
     completion.assert_not_called()
 
 
+@pytest.mark.skipif(
+    BRIDGES_EVERY_ROUTED_NAME, reason="this litellm bridges every routed name"
+)
 def test_use_responses_api_refuses_a_name_litellm_would_not_bridge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """litellm bridges only a routed name its model map leaves unresolved.
+    """litellm before 1.109 bridges only a routed name its model map leaves unresolved.
 
     Resolved to a chat model, the name would go to Chat Completions as the model id.
     """
@@ -4488,6 +4725,29 @@ def test_use_responses_api_refuses_a_name_litellm_would_not_bridge(
         llm.invoke("hi")
 
     completion.assert_not_called()
+
+
+@pytest.mark.skipif(
+    not BRIDGES_EVERY_ROUTED_NAME, reason="this litellm reads its model map first"
+)
+def test_use_responses_api_sends_a_routed_name_the_model_map_calls_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """litellm sends a routed name to the Responses API whatever its model map says
+    of it, so the flag holds and the renamed model goes out."""
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openrouter/responses/fake-model",
+        {"mode": "chat", "litellm_provider": "openrouter"},
+    )
+    llm = ChatLiteLLM(
+        model="openrouter/fake-model", api_key="k", use_responses_api=True
+    )
+
+    with patch.object(llm.client, "completion", return_value=_MOCK_OK) as completion:
+        llm.invoke("hi")
+
+    assert completion.call_args.kwargs["model"] == "openrouter/responses/fake-model"
 
 
 @pytest.mark.parametrize(
