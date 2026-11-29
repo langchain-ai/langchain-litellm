@@ -25,6 +25,7 @@ from langchain_litellm.chat_models.litellm import (
     _rejoin_split_reply,
 )
 from tests.utils import (
+    KEEPS_EVERY_UNSTREAMED_REASONING_ITEM,
     chat_completion_reply,
     function_call_item,
     message_item,
@@ -508,7 +509,15 @@ def test_an_item_from_elsewhere_stays_behind(
 @pytest.mark.parametrize(
     ("mode", "kept", "sent"),
     [
-        pytest.param("invoke", ["rs_2"], [("rs_2", "gAAAAB-2")], id="invoke"),
+        pytest.param(
+            "invoke",
+            *(
+                (["rs_1", "rs_2"], [])
+                if KEEPS_EVERY_UNSTREAMED_REASONING_ITEM
+                else (["rs_2"], [("rs_2", "gAAAAB-2")])
+            ),
+            id="invoke",
+        ),
         pytest.param("stream", ["rs_1", "rs_2"], [], id="stream"),
     ],
 )
@@ -516,7 +525,8 @@ def test_a_turn_with_several_items_goes_back_without_them(
     monkeypatch: pytest.MonkeyPatch, mode: str, kept: list[str], sent: list[Any]
 ) -> None:
     """litellm puts a turn's items ahead of its text and tool calls, which moves all
-    but a lone item. Unstreamed, litellm itself keeps only the last one."""
+    but a lone item. Unstreamed, litellm before 1.109 keeps only the last one, which
+    then goes back alone."""
     first_item = reasoning_item("rs_1", "Search first.", "gAAAAB-1")
     second_item = reasoning_item("rs_2", "Now the weather.", "gAAAAB-2")
     reply = responses_api_reply(first_item, second_item, message_item("On it."), CALL)
@@ -596,6 +606,28 @@ def test_a_router_that_may_answer_elsewhere_keeps_nothing(
     message = _first_turn(llm())
 
     assert "reasoning_items" not in message.additional_kwargs
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    ("call", "kept"),
+    [({"reasoning_effort": "high"}, True), ({}, False)],
+    ids=["call-effort", "no-call-effort"],
+)
+def test_a_router_keeps_items_when_the_call_effort_replaces_a_deployment_effort(
+    monkeypatch: pytest.MonkeyPatch, mode: str, call: dict[str, Any], kept: bool
+) -> None:
+    """A deployment's own ``reasoning`` setting is one replay cannot place, unless
+    the call's reasoning_effort replaces it, as litellm's Router does."""
+    serve_http(monkeypatch, REPLY, EVENTS)
+    deployment = {"model": DEPLOYMENT, "api_key": KEY, "reasoning": {"effort": "low"}}
+    llm = ChatLiteLLMRouter(
+        router=_router(deployment).router, model_name="gpt", model_kwargs=call
+    )
+
+    message = _first_turn(llm, mode)
+
+    assert ("reasoning_items" in message.additional_kwargs) is kept
 
 
 def test_an_unmarked_item_never_reaches_a_request_without_an_issuer(
