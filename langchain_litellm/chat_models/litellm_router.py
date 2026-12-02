@@ -917,84 +917,95 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         cost_named = False
         reply_id = None
 
-        async for chunk in await self.acompletion_with_retry(
+        upstream = await self.acompletion_with_retry(
             messages=message_dicts, run_manager=run_manager, **params
-        ):
-            if chunk.get("id"):
-                reply_id = chunk["id"]
-            # Parse usage metadata first
-            usage_metadata = None
-            if chunk.get("usage"):
-                usage_metadata = _create_usage_metadata(chunk["usage"])
+        )
+        try:
+            async for chunk in upstream:
+                if chunk.get("id"):
+                    reply_id = chunk["id"]
+                # Parse usage metadata first
+                usage_metadata = None
+                if chunk.get("usage"):
+                    usage_metadata = _create_usage_metadata(chunk["usage"])
 
-            # Read while `chunk` is still the raw response: both the usage-only
-            # branch below and the content path need these. A cost named on two
-            # chunks cannot be merged, since langchain raises on two floats.
-            cost_metadata = {} if cost_named else _stream_cost_metadata(chunk)
-            deployment_metadata = (
-                {} if first_chunk_yielded else _deployment_metadata(chunk, self.router)
-            )
-
-            # Check for empty choices
-            if len(chunk["choices"]) == 0:
-                # Yield pure usage chunk if present
-                if usage_metadata:
-                    chunk_obj = default_chunk_class(
-                        content="", usage_metadata=usage_metadata
-                    )
-                    # A stream reports its cost here, on a chunk with no content.
-                    if cost_metadata:
-                        chunk_obj.response_metadata.update(cost_metadata)
-                        cost_named = True
-                    cg_chunk = ChatGenerationChunk(message=chunk_obj)
-                    if run_manager:
-                        await run_manager.on_llm_new_token("", chunk=cg_chunk, **params)
-                    yield cg_chunk
-                continue
-
-            delta = chunk["choices"][0]["delta"]
-            # Read before `chunk` is rebound from the raw mapping to the message.
-            finish_reason = chunk["choices"][0].get("finish_reason")
-            root_metadata = _extract_root_provider_specific_fields(chunk)
-            chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning
-            )
-
-            if usage_metadata and isinstance(chunk, AIMessageChunk):
-                chunk.usage_metadata = usage_metadata
-
-            # Set response_metadata on the first chunk only
-            if not first_chunk_yielded and isinstance(chunk, AIMessageChunk):
-                chunk.response_metadata = {
-                    "model_name": self.model_name or self.model,
-                    "model_provider": "litellm",
-                    # Named once: it holds for the whole response, and langchain
-                    # concatenates a string that two merged chunks both carry.
-                    **deployment_metadata,
-                }
-                first_chunk_yielded = True
-
-            if finish_reason is not None and isinstance(chunk, AIMessageChunk):
-                chunk.response_metadata["finish_reason"] = finish_reason
-                if reply_id:
-                    chunk.response_metadata["id"] = reply_id
-
-            # Response-level, so here as on invoke, where llm_output lands them.
-            if root_metadata and isinstance(chunk, AIMessageChunk):
-                chunk.response_metadata["provider_specific_fields"] = root_metadata
-
-            # Some providers attach the usage, and so the cost, to a content chunk.
-            if cost_metadata and isinstance(chunk, AIMessageChunk):
-                chunk.response_metadata.update(cost_metadata)
-                cost_named = True
-
-            default_chunk_class = chunk.__class__
-            cg_chunk = ChatGenerationChunk(message=chunk)
-            if run_manager:
-                await run_manager.on_llm_new_token(
-                    chunk.content, chunk=cg_chunk, **params
+                # Read while `chunk` is still the raw response: both the usage-only
+                # branch below and the content path need these. A cost named on two
+                # chunks cannot be merged, since langchain raises on two floats.
+                cost_metadata = {} if cost_named else _stream_cost_metadata(chunk)
+                deployment_metadata = (
+                    {}
+                    if first_chunk_yielded
+                    else _deployment_metadata(chunk, self.router)
                 )
-            yield cg_chunk
+
+                # Check for empty choices
+                if len(chunk["choices"]) == 0:
+                    # Yield pure usage chunk if present
+                    if usage_metadata:
+                        chunk_obj = default_chunk_class(
+                            content="", usage_metadata=usage_metadata
+                        )
+                        # A stream reports its cost here, on a chunk with no content.
+                        if cost_metadata:
+                            chunk_obj.response_metadata.update(cost_metadata)
+                            cost_named = True
+                        cg_chunk = ChatGenerationChunk(message=chunk_obj)
+                        if run_manager:
+                            await run_manager.on_llm_new_token(
+                                "", chunk=cg_chunk, **params
+                            )
+                        yield cg_chunk
+                    continue
+
+                delta = chunk["choices"][0]["delta"]
+                # Read before `chunk` is rebound from the raw mapping to the message.
+                finish_reason = chunk["choices"][0].get("finish_reason")
+                root_metadata = _extract_root_provider_specific_fields(chunk)
+                chunk = _convert_delta_to_message_chunk(
+                    delta, default_chunk_class, thinking, reasoning
+                )
+
+                if usage_metadata and isinstance(chunk, AIMessageChunk):
+                    chunk.usage_metadata = usage_metadata
+
+                # Set response_metadata on the first chunk only
+                if not first_chunk_yielded and isinstance(chunk, AIMessageChunk):
+                    chunk.response_metadata = {
+                        "model_name": self.model_name or self.model,
+                        "model_provider": "litellm",
+                        # Named once: it holds for the whole response, and langchain
+                        # concatenates a string that two merged chunks both carry.
+                        **deployment_metadata,
+                    }
+                    first_chunk_yielded = True
+
+                if finish_reason is not None and isinstance(chunk, AIMessageChunk):
+                    chunk.response_metadata["finish_reason"] = finish_reason
+                    if reply_id:
+                        chunk.response_metadata["id"] = reply_id
+
+                # Response-level, so here as on invoke, where llm_output lands them.
+                if root_metadata and isinstance(chunk, AIMessageChunk):
+                    chunk.response_metadata["provider_specific_fields"] = root_metadata
+
+                # Some providers attach the usage, and so the cost, to a content chunk.
+                if cost_metadata and isinstance(chunk, AIMessageChunk):
+                    chunk.response_metadata.update(cost_metadata)
+                    cost_named = True
+
+                default_chunk_class = chunk.__class__
+                cg_chunk = ChatGenerationChunk(message=chunk)
+                if run_manager:
+                    await run_manager.on_llm_new_token(
+                        chunk.content, chunk=cg_chunk, **params
+                    )
+                yield cg_chunk
+        finally:
+            # Closing the consumer early must also release the upstream stream.
+            aclose = getattr(upstream, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     async def _agenerate(
         self,
