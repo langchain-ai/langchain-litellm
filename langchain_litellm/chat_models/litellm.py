@@ -1518,6 +1518,20 @@ def _collapse_text_only_content(content: list[Any]) -> str | list[Any]:
     ]
 
 
+def _data_block_cache_control(block: dict[str, Any]) -> Any:
+    """The prompt cache breakpoint of a data block, or None.
+
+    It sits on the block itself, or in its `extras`, where LangChain's message
+    normalization moves keys a standard block does not define.
+    """
+    if "cache_control" in block:
+        return block["cache_control"]
+    extras = block.get("extras")
+    if isinstance(extras, dict):
+        return extras.get("cache_control")
+    return None
+
+
 def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
     # Capture the original content from the message
     content = message.content
@@ -1547,6 +1561,11 @@ def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
                                 if key.startswith("file_")
                             }
                         )
+                    # The converter keeps only the source fields, so a prompt
+                    # cache breakpoint on the block would be lost. LiteLLM reads
+                    # it from the converted part, as on a text part.
+                    if (cache_control := _data_block_cache_control(item)) is not None:
+                        converted["cache_control"] = cache_control
                     new_content.append(converted)
 
                 # Skip tool calls and reasoning: tool calls go out via
