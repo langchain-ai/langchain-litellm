@@ -1999,6 +1999,14 @@ class ChatLiteLLM(BaseChatModel):
             )
         merged = {**params, **kwargs}
 
+        resolved_id = merged.get("previous_response_id") or params.get(
+            "previous_response_id"
+        )
+        if resolved_id:
+            merged["previous_response_id"] = resolved_id
+        else:
+            merged.pop("previous_response_id", None)
+
         # None means omitted: fall back rather than sending a null destination.
         for key in (*_DESTINATION_KEYS, "use_responses_api"):
             if key in kwargs and kwargs[key] is None:

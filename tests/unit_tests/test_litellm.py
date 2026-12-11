@@ -835,9 +835,14 @@ async def test_a_split_reply_keeps_its_tool_calls(
 
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke"])
+@pytest.mark.parametrize(
+    "call_kwargs",
+    [{}, {"previous_response_id": None}, {"previous_response_id": ""}],
+    ids=["omitted", "none", "empty"],
+)
 @pytest.mark.asyncio
 async def test_use_previous_response_id_trims_history_and_reaches_responses_api(
-    monkeypatch: pytest.MonkeyPatch, method: str
+    monkeypatch: pytest.MonkeyPatch, method: str, call_kwargs: dict[str, Any]
 ) -> None:
     """The server continues from its reply, so only the new turn is sent."""
     requests = serve_http(monkeypatch, responses_api_reply(message_item("Fine.")))
@@ -849,9 +854,9 @@ async def test_use_previous_response_id_trims_history_and_reaches_responses_api(
     ]
 
     if method == "invoke":
-        message = llm.invoke(history)
+        message = llm.invoke(history, **call_kwargs)
     else:
-        message = await llm.ainvoke(history)
+        message = await llm.ainvoke(history, **call_kwargs)
 
     payload = json.loads(requests[0].content)
     assert requests[0].url.path.endswith("/responses")
@@ -867,9 +872,14 @@ async def test_use_previous_response_id_trims_history_and_reaches_responses_api(
 
 
 @pytest.mark.parametrize("method", ["stream", "astream"])
+@pytest.mark.parametrize(
+    "call_kwargs",
+    [{}, {"previous_response_id": None}, {"previous_response_id": ""}],
+    ids=["omitted", "none", "empty"],
+)
 @pytest.mark.asyncio
 async def test_use_previous_response_id_streams_and_chains(
-    monkeypatch: pytest.MonkeyPatch, method: str
+    monkeypatch: pytest.MonkeyPatch, method: str, call_kwargs: dict[str, Any]
 ) -> None:
     """The Responses API bridge retains its id after either kind of stream."""
     reply = responses_api_reply(message_item("Fine."))
@@ -900,11 +910,19 @@ async def test_use_previous_response_id_streams_and_chains(
     ]
 
     if method == "stream":
-        message = _merge(list(llm.stream(history)))
+        message = _merge(list(llm.stream(history, **call_kwargs)))
     else:
-        message = _merge([chunk async for chunk in llm.astream(history)])
+        message = _merge([chunk async for chunk in llm.astream(history, **call_kwargs)])
 
-    assert json.loads(requests[0].content)["previous_response_id"] == "resp_previous"
+    payload = json.loads(requests[0].content)
+    assert payload["previous_response_id"] == "resp_previous"
+    assert payload["input"] == [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "How are you?"}],
+        }
+    ]
     assert message.response_metadata["id"] == "resp_1"
 
 
