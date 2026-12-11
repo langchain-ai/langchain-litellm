@@ -27,6 +27,7 @@ from langchain_litellm.chat_models.litellm import (
     _FALLBACK_SETTINGS,
     _REPLAY_SETTINGS,
     ChatLiteLLM,
+    _astream_raising_model_errors,
     _convert_delta_to_message_chunk,
     _convert_dict_to_message,
     _cost_metadata,
@@ -37,6 +38,7 @@ from langchain_litellm.chat_models.litellm import (
     _is_claude,
     _keep_reasoning_items,
     _keep_thinking_blocks,
+    _raising_model_errors,
     _refuses_forced_tools,
     _rejoin_split_reply,
     _resolve_deployment,
@@ -47,6 +49,7 @@ from langchain_litellm.chat_models.litellm import (
     _sends_to_responses_api,
     _sent_base,
     _stream_cost_metadata,
+    _stream_raising_model_errors,
     _ThinkingBlockAssembler,
 )
 
@@ -696,7 +699,11 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         def _completion_with_retry(**kwargs: Any) -> Any:
             return self.router.completion(**kwargs)
 
-        return _completion_with_retry(**kwargs)
+        with _raising_model_errors():
+            response = _completion_with_retry(**kwargs)
+        return (
+            _stream_raising_model_errors(response) if kwargs.get("stream") else response
+        )
 
     async def acompletion_with_retry(
         self,
@@ -716,7 +723,13 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         async def _completion_with_retry(**kwargs: Any) -> Any:
             return await self.router.acompletion(**kwargs)
 
-        return await _completion_with_retry(**kwargs)
+        with _raising_model_errors():
+            response = await _completion_with_retry(**kwargs)
+        return (
+            _astream_raising_model_errors(response)
+            if kwargs.get("stream")
+            else response
+        )
 
     def _generate(
         self,
