@@ -19,7 +19,7 @@ repos:
       - id: detect-private-key
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: a76b92851fc9eede9f9bc4073eb55202f34eb0df  # frozen: 0.39.0
+    rev: 5cd68003238a7d47422b94d96a5fa492667cc92c  # frozen: 0.40.0
     hooks:
       - id: check-github-workflows
       - id: check-dependabot
@@ -30,7 +30,7 @@ repos:
       - id: actionlint
 
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
-    rev: c92afdf2c6ca336aaa8f39e2bd8d48f62dbd8e1f  # frozen: v1.31.1
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8  # frozen: v1.33.1
     hooks:
       - id: zizmor
 
@@ -71,6 +71,13 @@ repos:
         language: unsupported
         files: ^(pyproject\.toml|uv\.lock)$
         pass_filenames: false
+      - id: action-pin-comments
+        name: action pins name a full release
+        # A major-only comment names a tag upstream moves, and Dependabot bumps
+        # such a pin's SHA without its comment.
+        entry: 'uses:\s+\S+@[0-9a-f]{40}(?!\s+#\s*v?\d+\.\d+\.\d+\s*$)'
+        language: pygrep
+        files: ^\.github/workflows/.*\.ya?ml$
       - id: mypy
         name: mypy
         entry: uv run --frozen --group typing mypy .

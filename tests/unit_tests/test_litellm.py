@@ -32,6 +32,7 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import Tool
 from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function
+from openai.types.responses import ResponseItemList
 from pydantic import BaseModel, ValidationError
 
 # first-party
@@ -48,6 +49,8 @@ from langchain_litellm.chat_models.litellm import (
     _stream_cost_metadata,
 )
 from tests.utils import (
+    BRIDGES_EVERY_ROUTED_NAME,
+    DROPS_STORED_INSTRUCTIONS,
     OPUS_4_7_THINKS_ADAPTIVELY,
     chat_completion_events,
     chat_completion_reply,
@@ -1008,6 +1011,38 @@ def test_use_previous_response_id_flag_off_keeps_history() -> None:
     assert chained_id is None
 
 
+def _chaining_llm(kind: str) -> ChatLiteLLM:
+    """A model, or a Router over one OpenAI deployment, that chains its calls."""
+    if kind == "model":
+        return ChatLiteLLM(
+            model="gpt-4o-mini", api_key="k", use_previous_response_id=True
+        )
+    return ChatLiteLLMRouter(
+        router=litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-4o-mini",
+                    "litellm_params": {
+                        "model": "openai/responses/gpt-4o-mini",
+                        "api_key": "k",
+                    },
+                }
+            ]
+        ),
+        use_previous_response_id=True,
+    )
+
+
+def _posted_to_responses(requests: list[httpx.Request]) -> dict[str, Any]:
+    """The body of the one POST to the Responses API, beside any GET litellm sends."""
+    (posted,) = [
+        request
+        for request in requests
+        if request.method == "POST" and request.url.path.endswith("/responses")
+    ]
+    return json.loads(posted.content)
+
+
 @pytest.mark.parametrize("kind", ["model", "router"])
 @pytest.mark.parametrize(
     "system", [SystemMessage("Rules"), ChatMessage(role="system", content="Rules")]
@@ -1017,27 +1052,8 @@ def test_use_previous_response_id_resends_system_instructions(
 ) -> None:
     """The chained request carries the system message as instructions."""
     requests = serve_http(monkeypatch, responses_api_reply(message_item("Fine.")))
-    if kind == "model":
-        llm = ChatLiteLLM(
-            model="gpt-4o-mini", api_key="k", use_previous_response_id=True
-        )
-    else:
-        llm = ChatLiteLLMRouter(
-            router=litellm.Router(
-                model_list=[
-                    {
-                        "model_name": "gpt-4o-mini",
-                        "litellm_params": {
-                            "model": "openai/responses/gpt-4o-mini",
-                            "api_key": "k",
-                        },
-                    }
-                ]
-            ),
-            use_previous_response_id=True,
-        )
 
-    llm.invoke(
+    _chaining_llm(kind).invoke(
         [
             system,
             HumanMessage("Earlier"),
@@ -1046,8 +1062,63 @@ def test_use_previous_response_id_resends_system_instructions(
         ]
     )
 
-    payload = json.loads(requests[0].content)
+    payload = _posted_to_responses(requests)
     assert payload["instructions"] == "Rules"
+    assert payload["previous_response_id"] == "resp_previous"
+    assert [item["role"] for item in payload["input"]] == ["user"]
+
+
+@pytest.mark.skipif(
+    not DROPS_STORED_INSTRUCTIONS, reason="this litellm never lists a chain's input"
+)
+@pytest.mark.parametrize("kind", ["model", "router"])
+def test_use_previous_response_id_omits_a_system_prompt_the_chain_stored(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The chained request repeats no system prompt the chain stored as input."""
+    stored = {
+        "object": "list",
+        "data": [
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "system",
+                "content": [{"type": "input_text", "text": "Rules"}],
+            },
+            {
+                "id": "msg_2",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Earlier"}],
+            },
+        ],
+        "first_id": "msg_1",
+        "last_id": "msg_2",
+        "has_more": False,
+    }
+    ResponseItemList.model_validate(stored)
+    requests: list[httpx.Request] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=stored, request=request)
+        body = responses_api_reply(message_item("Fine."))
+        return httpx.Response(200, json=body, request=request)
+
+    serve_requests(monkeypatch, reply)
+
+    _chaining_llm(kind).invoke(
+        [
+            SystemMessage("Rules"),
+            HumanMessage("Earlier"),
+            AIMessage("A", response_metadata={"id": "resp_previous"}),
+            HumanMessage("Now"),
+        ]
+    )
+
+    payload = _posted_to_responses(requests)
+    assert "instructions" not in payload
     assert payload["previous_response_id"] == "resp_previous"
     assert [item["role"] for item in payload["input"]] == ["user"]
 
@@ -4310,6 +4381,221 @@ def test_fallbacks_named_for_the_responses_api_reach_it_without_the_flag(
     assert sent == [("/v1/responses", "gpt-4o-mini"), ("/v1/responses", "gpt-4.1-nano")]
 
 
+@pytest.fixture(params=["base", "router"])
+def max_tokens_cache_setup(
+    request: pytest.FixtureRequest,
+) -> tuple[Any, Any]:
+    cache = InMemoryCache()
+    backend: Any = litellm
+    model_class: type[ChatLiteLLM] = ChatLiteLLM
+    common: dict[str, Any] = {
+        "model": "openai/gpt-4o-mini",
+        "api_key": "fake",
+        "cache": cache,
+    }
+
+    if request.param == "router":
+        backend = make_router()
+        model_class = ChatLiteLLMRouter
+        common = {"router": backend, "cache": cache}
+
+    def make_model(config: dict[str, Any]) -> ChatLiteLLM:
+        return model_class(**common, **config)
+
+    return make_model, backend
+
+
+async def _assert_max_tokens_cache_calls(
+    backend: Any,
+    method: str,
+    requests: list[tuple[Any, dict[str, Any], int | None]],
+) -> None:
+    def reply(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": f"limit={kwargs.get('max_tokens')}",
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "total_tokens": 2,
+            },
+        }
+
+    expected_limits = list(dict.fromkeys(limit for _, _, limit in requests))
+    backend_method = "acompletion" if method == "ainvoke" else "completion"
+
+    with patch.object(
+        backend,
+        backend_method,
+        side_effect=reply,
+        new_callable=AsyncMock if method == "ainvoke" else None,
+    ) as completion:
+        # The second pass must retrieve both answers from the cache.
+        for _ in range(2):
+            for model, call_kwargs, expected_limit in requests:
+                result = getattr(model, method)(
+                    "same prompt", mock_response="ok", **call_kwargs
+                )
+                if method == "ainvoke":
+                    result = await result
+
+                assert result.content == f"limit={expected_limit}"
+
+            assert completion.call_count == len(expected_limits)
+
+        assert [
+            call.kwargs.get("max_tokens") for call in completion.call_args_list
+        ] == expected_limits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["invoke", "ainvoke"])
+@pytest.mark.parametrize(
+    ("first_config", "second_config", "expected_limits"),
+    [
+        pytest.param(
+            {"max_tokens": 5},
+            {"max_tokens": 500},
+            (5, 500),
+            id="different-constructor-limits",
+        ),
+        pytest.param(
+            {},
+            {"max_tokens": None},
+            (None, None),
+            id="unset-and-none",
+        ),
+        pytest.param(
+            {},
+            {"max_tokens": 5},
+            (None, 5),
+            id="unset-and-configured",
+        ),
+        pytest.param(
+            {"model_kwargs": {"max_tokens": 5}},
+            {"model_kwargs": {"max_tokens": 500}},
+            (5, 500),
+            id="different-model-kwargs-limits",
+        ),
+        pytest.param(
+            {"max_tokens": 5, "model_kwargs": {"max_tokens": 500}},
+            {"max_tokens": 5},
+            (500, 5),
+            id="model-kwargs-overrides-field",
+        ),
+        pytest.param(
+            {"max_tokens": 5, "model_kwargs": {"max_tokens": 500}},
+            {"max_tokens": 500},
+            (500, 500),
+            id="same-effective-limit",
+        ),
+        pytest.param(
+            {"max_tokens": 5, "model_kwargs": {"max_tokens": None}},
+            {},
+            (None, None),
+            id="model-kwargs-none-overrides-field",
+        ),
+    ],
+)
+async def test_max_tokens_cache_configuration(
+    max_tokens_cache_setup: tuple[Any, Any],
+    method: str,
+    first_config: dict[str, Any],
+    second_config: dict[str, Any],
+    expected_limits: tuple[int | None, int | None],
+) -> None:
+    make_model, backend = max_tokens_cache_setup
+    first = make_model(first_config)
+    second = make_model(second_config)
+
+    await _assert_max_tokens_cache_calls(
+        backend,
+        method,
+        [
+            (first, {}, expected_limits[0]),
+            (second, {}, expected_limits[1]),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["invoke", "ainvoke"])
+@pytest.mark.parametrize(
+    ("first_bind", "first_call", "second_bind", "second_call", "expected_limits"),
+    [
+        pytest.param(
+            {},
+            {"max_tokens": 50},
+            {},
+            {"max_tokens": 100},
+            (50, 100),
+            id="different-call-overrides",
+        ),
+        pytest.param(
+            {},
+            {"max_tokens": 50},
+            {"max_tokens": 50},
+            {},
+            (50, 50),
+            id="direct-and-bound-match",
+        ),
+        pytest.param(
+            {"max_tokens": 50},
+            {"max_tokens": 100},
+            {},
+            {"max_tokens": 100},
+            (100, 100),
+            id="call-overrides-bound-value",
+        ),
+        pytest.param(
+            {},
+            {"max_tokens": None},
+            {"max_tokens": None},
+            {},
+            (None, None),
+            id="direct-and-bound-none",
+        ),
+        pytest.param(
+            {},
+            {},
+            {},
+            {"max_tokens": None},
+            (500, None),
+            id="call-none-overrides-default",
+        ),
+    ],
+)
+async def test_max_tokens_cache_overrides(
+    max_tokens_cache_setup: tuple[Any, Any],
+    method: str,
+    first_bind: dict[str, Any],
+    first_call: dict[str, Any],
+    second_bind: dict[str, Any],
+    second_call: dict[str, Any],
+    expected_limits: tuple[int | None, int | None],
+) -> None:
+    make_model, backend = max_tokens_cache_setup
+    model = make_model({"max_tokens": 5, "model_kwargs": {"max_tokens": 500}})
+    first = model.bind(**first_bind) if first_bind else model
+    second = model.bind(**second_bind) if second_bind else model
+
+    await _assert_max_tokens_cache_calls(
+        backend,
+        method,
+        [
+            (first, first_call, expected_limits[0]),
+            (second, second_call, expected_limits[1]),
+        ],
+    )
+
+
 def test_use_responses_api_keeps_its_own_cache_entries() -> None:
     """A cached Chat Completions reply must not answer a call meant for Responses."""
     cache = InMemoryCache()
@@ -4413,10 +4699,13 @@ def test_use_previous_response_id_refuses_a_deployment_id() -> None:
     completion.assert_not_called()
 
 
+@pytest.mark.skipif(
+    BRIDGES_EVERY_ROUTED_NAME, reason="this litellm bridges every routed name"
+)
 def test_use_responses_api_refuses_a_name_litellm_would_not_bridge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """litellm bridges only a routed name its model map leaves unresolved.
+    """litellm before 1.109 bridges only a routed name its model map leaves unresolved.
 
     Resolved to a chat model, the name would go to Chat Completions as the model id.
     """
@@ -4436,6 +4725,29 @@ def test_use_responses_api_refuses_a_name_litellm_would_not_bridge(
         llm.invoke("hi")
 
     completion.assert_not_called()
+
+
+@pytest.mark.skipif(
+    not BRIDGES_EVERY_ROUTED_NAME, reason="this litellm reads its model map first"
+)
+def test_use_responses_api_sends_a_routed_name_the_model_map_calls_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """litellm sends a routed name to the Responses API whatever its model map says
+    of it, so the flag holds and the renamed model goes out."""
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openrouter/responses/fake-model",
+        {"mode": "chat", "litellm_provider": "openrouter"},
+    )
+    llm = ChatLiteLLM(
+        model="openrouter/fake-model", api_key="k", use_responses_api=True
+    )
+
+    with patch.object(llm.client, "completion", return_value=_MOCK_OK) as completion:
+        llm.invoke("hi")
+
+    assert completion.call_args.kwargs["model"] == "openrouter/responses/fake-model"
 
 
 @pytest.mark.parametrize(
