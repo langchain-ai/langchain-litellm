@@ -160,18 +160,17 @@ def _public_request_params(params: Mapping[str, Any]) -> dict[str, Any]:
         public[key] = value
     return public
 
+
 def _public_cache_settings(
-        settings: Mapping[str, Any],
-        *,
-        exclude: tuple[str, ...] = (),
+    settings: Mapping[str, Any],
+    *,
+    exclude: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Return public settings relevant to cache identity."""
-    return{
+    return {
         key: value
         for key, value in _public_request_params(settings).items()
-        if value is not None
-        and key not in _CACHE_IGNORED_PARAMS
-        and key not in exclude
+        if value is not None and key not in _CACHE_IGNORED_PARAMS and key not in exclude
     }
 
 
@@ -181,7 +180,7 @@ def _cache_json_default(value: Any) -> Any:
 
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
-    raise TypeError( 
+    raise TypeError(
         f"unsupported LiteLLM cache parameter type: {type(value).__qualname__}"
     )
 
@@ -2062,8 +2061,8 @@ class ChatLiteLLM(BaseChatModel):
             )
         return f"{provider}/{routed}"
 
-    def _overlay_call_params(self,
-        params: Mapping[str, Any], kwargs: Mapping[str, Any]
+    def _overlay_call_params(
+        self, params: Mapping[str, Any], kwargs: Mapping[str, Any]
     ) -> dict[str, Any]:
         merged = {**params, **kwargs}
 

@@ -17,6 +17,7 @@ from langchain_litellm import ChatLiteLLM, ChatLiteLLMRouter
 MODEL = "openai/gpt-4o-mini"
 OTHER_MODEL = "openai/gpt-4o"
 
+
 def make_router(
     model: str = MODEL,
     api_base: str = "https://one.example/v1",
@@ -41,9 +42,7 @@ def make_router(
     router.content_policy_fallbacks = []
 
     router.get_model_list.side_effect = lambda model_name: [
-        entry
-        for entry in router.model_list
-        if entry["model_name"] == model_name
+        entry for entry in router.model_list if entry["model_name"] == model_name
     ]
 
     return router
@@ -53,10 +52,11 @@ def make_router(
 def model_class(request: pytest.FixtureRequest) -> type[ChatLiteLLM]:
     return request.param
 
+
 def make_model(
-        cls: type[ChatLiteLLM],
-        cache : InMemoryCache,
-        **setting: Any,
+    cls: type[ChatLiteLLM],
+    cache: InMemoryCache,
+    **setting: Any,
 ) -> ChatLiteLLM:
     options = {"model": MODEL, "api_key": "dummy-key", **setting}
     if cls is ChatLiteLLMRouter:
@@ -71,7 +71,7 @@ def generations(
 ) -> Mock:
     calls = Mock()
 
-    def generate(*args: Any, **kwargs: Any)->ChatResult:
+    def generate(*args: Any, **kwargs: Any) -> ChatResult:
         calls()
         message = AIMessage(content=f"generation {calls.call_count}")
         return ChatResult(generations=[ChatGeneration(message=message)])
@@ -79,19 +79,21 @@ def generations(
     async def agenerate(*args: Any, **kwargs: Any) -> ChatResult:
         return generate(*args, **kwargs)
 
-
     monkeypatch.setattr(model_class, "_generate", generate)
     monkeypatch.setattr(model_class, "_agenerate", agenerate)
     return calls
+
 
 @pytest.fixture(params=["invoke", "ainvoke"])
 def method(request: pytest.FixtureRequest) -> str:
     return request.param
 
+
 async def call(model: Any, method: str, **kwargs: Any) -> Any:
     if method == "ainvoke":
         return (await model.ainvoke("hello", **kwargs)).content
     return model.invoke("hello", **kwargs).content
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -100,26 +102,41 @@ async def call(model: Any, method: str, **kwargs: Any) -> Any:
         ({"temperature": 0.5}, {"model_kwargs": {"temperature": 0.5}}),
         ({"model": OTHER_MODEL}, {"model_kwargs": {"model": OTHER_MODEL}}),
         (
-            {"model_kwargs": {"response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "answer", "strict": True},
-            }}},
-            {"model_kwargs": {"response_format": {
-                "json_schema": {"strict": True, "name": "answer"},
-                "type": "json_schema",
-            }}},
+            {
+                "model_kwargs": {
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": "answer", "strict": True},
+                    }
+                }
+            },
+            {
+                "model_kwargs": {
+                    "response_format": {
+                        "json_schema": {"strict": True, "name": "answer"},
+                        "type": "json_schema",
+                    }
+                }
+            },
         ),
         ({"streaming": False}, {"streaming": True}),
         ({"request_timeout": 5.0}, {"request_timeout": 30.0}),
         ({"max_retries": 0}, {"max_retries": 3}),
         ({"api_key": "dummy-a"}, {"api_key": "dummy-b"}),
-        ({"extra_headers": {"Authorization": "dummy-a"}},
-         {"extra_headers": {"Authorization": "dummy-b"}}),
+        (
+            {"extra_headers": {"Authorization": "dummy-a"}},
+            {"extra_headers": {"Authorization": "dummy-b"}},
+        ),
     ],
     ids=[
-        "temperature-field-vs-kwargs", "model-field-vs-kwargs",
-        "nested-dict-order", "streaming", "timeout", "retries",
-        "api-key", "extra-headers",
+        "temperature-field-vs-kwargs",
+        "model-field-vs-kwargs",
+        "nested-dict-order",
+        "streaming",
+        "timeout",
+        "retries",
+        "api-key",
+        "extra-headers",
     ],
 )
 async def test_equal_effective_settings_reuse_cached_reply(
@@ -177,10 +194,12 @@ def test_secrets_stay_out_of_cache_and_invocation_params(
     if source == "field":
         settings = private
     elif source == "model_kwargs":
-        settings = {"model_kwargs": {
-            **private,
-            "aws_secret_access_key": "dummy-secret-aws",
-        }}
+        settings = {
+            "model_kwargs": {
+                **private,
+                "aws_secret_access_key": "dummy-secret-aws",
+            }
+        }
     else:
         per_call = private
 
@@ -204,9 +223,7 @@ def test_api_key_supplied_only_in_model_kwargs_is_redacted() -> None:
 
     assert model._client_params["api_key"] == "dummy-kwargs-only-secret"
     assert "dummy-kwargs-only-secret" not in model._get_llm_string()
-    assert "dummy-kwargs-only-secret" not in json.dumps(
-        model._get_invocation_params()
-    )
+    assert "dummy-kwargs-only-secret" not in json.dumps(model._get_invocation_params())
 
 
 @pytest.mark.asyncio
@@ -228,9 +245,7 @@ async def test_router_cache_tracks_the_called_groups_deployment(
 ) -> None:
     cache = InMemoryCache()
     first = make_model(model_class, cache, router=make_router())
-    second = make_model(
-        model_class, cache, router=make_router(deployment, endpoint)
-    )
+    second = make_model(model_class, cache, router=make_router(deployment, endpoint))
     equivalent = make_model(
         model_class, cache, router=make_router(deployment, endpoint)
     )

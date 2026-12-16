@@ -317,8 +317,8 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         raise ValueError(f"Model {model_name} not found in model_list.")
 
     def _get_fallback_rules(
-            self,
-            params: Mapping[str, Any],
+        self,
+        params: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Resolve per-call fallback rules over router defaults."""
 
@@ -333,8 +333,8 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         return fallback_rules
 
     def _get_group_deployments(
-            self,
-            group: str,
+        self,
+        group: str,
     ) -> list[dict[str, Any]]:
         """Collect public deployment settings for a model group."""
 
@@ -361,11 +361,11 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         return deployments
 
     def _get_group_fallback(
-            self,
-            group: str,
-            fallback_rules: dict[str, Any],
+        self,
+        group: str,
+        fallback_rules: dict[str, Any],
     ) -> dict[str, Any]:
-        
+
         active_fallbacks = {}
 
         for key, value in fallback_rules.items():
@@ -375,7 +375,6 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 active_fallbacks[key] = chain
 
         return active_fallbacks
-
 
     def _cache_destination(self, params: Mapping[str, Any]) -> Any:
 
@@ -395,11 +394,10 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             visited_groups.add(model)
 
         for group in pending_group:
-
-            #collect deploymens for the current group.
+            # collect deploymens for the current group.
             deployments.extend(self._get_group_deployments(group))
 
-            #Find applicable fallback chains.
+            # Find applicable fallback chains.
             group_fallbacks = self._get_group_fallback(group, fallback_rules)
 
             if not group_fallbacks:
@@ -407,7 +405,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
 
             active_fallbacks[group] = _public_request_params(group_fallbacks)
 
-            #Discover additional model groups.
+            # Discover additional model groups.
             for chain in group_fallbacks.values():
                 for fallback in chain:
                     if isinstance(fallback, Mapping):
@@ -420,9 +418,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                         pending_group.append(target)
 
         return {
-            "defaults": _public_cache_settings(
-                defaults, exclude=_FALLBACK_SETTINGS
-            ),
+            "defaults": _public_cache_settings(defaults, exclude=_FALLBACK_SETTINGS),
             "deployments": deployments,
             "fallback": active_fallbacks,
         }
