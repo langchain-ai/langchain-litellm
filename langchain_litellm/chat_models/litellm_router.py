@@ -37,6 +37,8 @@ from langchain_litellm.chat_models.litellm import (
     _is_claude,
     _keep_reasoning_items,
     _keep_thinking_blocks,
+    _public_cache_settings,
+    _public_request_params,
     _refuses_forced_tools,
     _rejoin_split_reply,
     _resolve_deployment,
@@ -313,6 +315,113 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 self.model_name = model_name
                 return
         raise ValueError(f"Model {model_name} not found in model_list.")
+
+    def _get_fallback_rules(
+        self,
+        params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Resolve per-call fallback rules over router defaults."""
+
+        fallback_rules = {}
+
+        for key in _FALLBACK_SETTINGS:
+            if key in params:
+                fallback_rules[key] = params[key]
+            else:
+                fallback_rules[key] = getattr(self.router, key, None)
+
+        return fallback_rules
+
+    def _get_group_deployments(
+        self,
+        group: str,
+    ) -> list[dict[str, Any]]:
+        """Collect public deployment settings for a model group."""
+
+        deployments = []
+        model_list = self.router.get_model_list(model_name=group) or []
+
+        for deployment in model_list:
+            settings = dict(deployment.get("litellm_params") or {})
+            model_info = deployment.get("model_info") or {}
+            base_model = model_info.get("base_model")
+
+            if base_model is not None:
+                settings.setdefault("base_model", base_model)
+
+            deployments.append(
+                {
+                    "group": group,
+                    "settings": _public_cache_settings(
+                        settings, exclude=_FALLBACK_SETTINGS
+                    ),
+                }
+            )
+
+        return deployments
+
+    def _get_group_fallback(
+        self,
+        group: str,
+        fallback_rules: dict[str, Any],
+    ) -> dict[str, Any]:
+
+        active_fallbacks = {}
+
+        for key, value in fallback_rules.items():
+            chain, _ = get_fallback_model_group(value or [], group)
+
+            if chain:
+                active_fallbacks[key] = chain
+
+        return active_fallbacks
+
+    def _cache_destination(self, params: Mapping[str, Any]) -> Any:
+
+        defaults = self.router.default_litellm_params or {}
+        fallback_rules = self._get_fallback_rules(params)
+
+        model = params.get("model")
+
+        pending_group: list[str] = []
+        visited_groups: set[str] = set()
+
+        deployments: list[dict[str, Any]] = []
+        active_fallbacks: dict[str, dict[str, Any]] = {}
+
+        if isinstance(model, str):
+            pending_group.append(model)
+            visited_groups.add(model)
+
+        for group in pending_group:
+            # collect deploymens for the current group.
+            deployments.extend(self._get_group_deployments(group))
+
+            # Find applicable fallback chains.
+            group_fallbacks = self._get_group_fallback(group, fallback_rules)
+
+            if not group_fallbacks:
+                continue
+
+            active_fallbacks[group] = _public_request_params(group_fallbacks)
+
+            # Discover additional model groups.
+            for chain in group_fallbacks.values():
+                for fallback in chain:
+                    if isinstance(fallback, Mapping):
+                        target = fallback.get("model")
+                    else:
+                        target = fallback
+
+                    if isinstance(target, str) and target not in visited_groups:
+                        visited_groups.add(target)
+                        pending_group.append(target)
+
+        return {
+            "defaults": _public_cache_settings(defaults, exclude=_FALLBACK_SETTINGS),
+            "deployments": deployments,
+            "fallback": active_fallbacks,
+        }
 
     def _is_claude_model(self) -> bool:
         """Answer for the deployments a call may reach, not the Router alias.

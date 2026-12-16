@@ -83,7 +83,14 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_core.utils.pydantic import TypeBaseModel, is_basemodel_subclass
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.types.utils import Delta
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretBytes,
+    SecretStr,
+    model_validator,
+)
 from typing_extensions import is_typeddict
 
 from langchain_litellm._version import __version__
@@ -92,6 +99,92 @@ logger = logging.getLogger(__name__)
 
 # Per-call kwargs that decide WHERE litellm sends the request.
 _DESTINATION_KEYS = ("model", "custom_llm_provider")
+
+_CACHE_IGNORED_PARAMS = (
+    "stream",
+    "streaming",
+    "timeout",
+    "request_timeout",
+    "stream_timeout",
+    "max_retries",
+    "num_retries",
+)
+
+_PRIVATE_REQUEST_PARAMS = (
+    "api_key",
+    "headers",
+    "extra_headers",
+    "authorization",
+    "azure_ad_token",
+    "azure_ad_token_provider",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_web_identity_token",
+    "client_secret",
+    "credentials",
+    "vertex_credentials",
+    "vertex_ai_credentials",
+)
+
+
+def _public_fallbacks(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return [_public_fallbacks(item) for item in value]
+    if isinstance(value, Mapping):
+        # Group-to-chain mappings have a single group name and a list of hops.
+        if len(value) == 1:
+            group, chain = next(iter(value.items()))
+            if isinstance(chain, (list, tuple)):
+                return {group: _public_fallbacks(chain)}
+        return _public_request_params(value)
+    return value
+
+
+def _public_request_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    public: dict[str, Any] = {}
+    for key, value in params.items():
+        name = key.lower()
+        if (
+            name in _PRIVATE_REQUEST_PARAMS
+            or name.endswith("_api_key")
+            or isinstance(value, (SecretBytes, SecretStr))
+        ):
+            continue
+
+        if name in (*_FALLBACK_SETTINGS, "model_fallbacks"):
+            value = _public_fallbacks(value)
+        elif name == "extra_body" and isinstance(value, Mapping):
+            value = _public_request_params(value)
+
+        public[key] = value
+    return public
+
+
+def _public_cache_settings(
+    settings: Mapping[str, Any],
+    *,
+    exclude: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Return public settings relevant to cache identity."""
+    return {
+        key: value
+        for key, value in _public_request_params(settings).items()
+        if value is not None and key not in _CACHE_IGNORED_PARAMS and key not in exclude
+    }
+
+
+def _cache_json_default(value: Any) -> Any:
+    if is_basemodel_subclass(value):
+        return value.model_json_schema()
+
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    raise TypeError(
+        f"unsupported LiteLLM cache parameter type: {type(value).__qualname__}"
+    )
+
+
 # Settings that make litellm or its Router re-send a failed request elsewhere.
 _FALLBACK_SETTINGS = (
     "fallbacks",
@@ -618,6 +711,10 @@ def _stored_thinking_blocks(
         {**block, _ORIGIN: origin, _PREFIX: prefix}
         for block in _signed_thinking_blocks(blocks)
     ]
+
+
+class _UncacheableRequest(Exception):
+    """The effective request has no stable cache representation."""
 
 
 class _ThinkingBlockAssembler:
@@ -1964,6 +2061,21 @@ class ChatLiteLLM(BaseChatModel):
             )
         return f"{provider}/{routed}"
 
+    def _overlay_call_params(
+        self, params: Mapping[str, Any], kwargs: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        merged = {**params, **kwargs}
+
+        # None means omitted: fall back rather than sending a null destination.
+        for key in (*_DESTINATION_KEYS, "use_responses_api"):
+            if key in kwargs and kwargs[key] is None:
+                merged[key] = params.get(key)
+
+        if merged.get("use_responses_api") is None:
+            merged["use_responses_api"] = self.use_responses_api
+
+        return merged
+
     def _merge_call_params(
         self, params: dict[str, Any], kwargs: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1997,16 +2109,10 @@ class ChatLiteLLM(BaseChatModel):
                 "Set use_previous_response_id on the ChatLiteLLM model, not in "
                 "model_kwargs."
             )
-        merged = {**params, **kwargs}
 
-        # None means omitted: fall back rather than sending a null destination.
-        for key in (*_DESTINATION_KEYS, "use_responses_api"):
-            if key in kwargs and kwargs[key] is None:
-                merged[key] = params.get(key)
+        merged = self._overlay_call_params(params, kwargs)
 
-        use_responses_api = merged.pop("use_responses_api", None)
-        if use_responses_api is None:
-            use_responses_api = self.use_responses_api
+        use_responses_api = merged.pop("use_responses_api")
         if use_responses_api or self.use_previous_response_id:
             merged["model"] = self._route_to_responses_api(merged)
 
@@ -2286,14 +2392,18 @@ class ChatLiteLLM(BaseChatModel):
             llm_output["provider_specific_fields"] = provider_specific_fields
         return ChatResult(generations=generations, llm_output=llm_output)
 
-    def _create_message_dicts(
-        self, messages: list[BaseMessage], stop: list[str] | None
-    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def _request_defaults(self, stop: list[str] | None) -> dict[str, Any]:
         params = self._client_params
         if stop is not None:
             if "stop" in params:
                 raise ValueError("`stop` found in both the input and default params.")
             params["stop"] = stop
+        return params
+
+    def _create_message_dicts(
+        self, messages: list[BaseMessage], stop: list[str] | None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        params = self._request_defaults(stop)
         message_dicts = [_convert_message_to_dict(m) for m in messages]
         return message_dicts, params
 
@@ -2837,21 +2947,80 @@ class ChatLiteLLM(BaseChatModel):
 
     @property
     def _identifying_params(self) -> dict[str, Any]:
-        """Get the identifying parameters."""
-        set_model_value = self.model
-        if self.model_name is not None:
-            set_model_value = self.model_name
+        return self._public_invocation_params()
+
+    def _public_invocation_params(
+        self, stop: list[str] | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        params = self._overlay_call_params(self._request_defaults(stop), kwargs)
+        params["use_previous_response_id"] = self.use_previous_response_id
+        return _public_request_params(params)
+
+    def _get_invocation_params(
+        self, stop: list[str] | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
         return {
-            "model": set_model_value,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "top_k": self.top_k,
-            "n": self.n,
-            "num_ctx": self.num_ctx,
-            "use_responses_api": self.use_responses_api,
-            "use_previous_response_id": self.use_previous_response_id,
-            "max_tokens": self.model_kwargs.get("max_tokens", self.max_tokens),
+            **self._public_invocation_params(stop, **kwargs),
+            "_type": self._llm_type,
         }
+
+    def _cache_destination(self, params: Mapping[str, Any]) -> Any:
+        return None
+
+    def _get_llm_string(self, stop: list[str] | None = None, **kwargs: Any) -> str:
+        default = self._request_defaults(stop)
+        merged = self._merge_call_params(default, kwargs)
+        params = _public_cache_settings(merged)
+
+        identity = {
+            "type": self._llm_type,
+            "params": params,
+            "use_previous_response_id": self.use_previous_response_id,
+            "destination": self._cache_destination(params),
+        }
+        try:
+            return json.dumps(
+                identity,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=_cache_json_default,
+            )
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise _UncacheableRequest from exc
+
+    def _generate_with_cache(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        try:
+            return super()._generate_with_cache(
+                messages, stop=stop, run_manager=run_manager, **kwargs
+            )
+        except _UncacheableRequest:
+            uncached = self.model_copy(update={"cache": False})
+            return super(ChatLiteLLM, uncached)._generate_with_cache(
+                messages, stop=stop, run_manager=run_manager, **kwargs
+            )
+
+    async def _agenerate_with_cache(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        try:
+            return await super()._agenerate_with_cache(
+                messages, stop=stop, run_manager=run_manager, **kwargs
+            )
+        except _UncacheableRequest:
+            uncached = self.model_copy(update={"cache": False})
+            return await super(ChatLiteLLM, uncached)._agenerate_with_cache(
+                messages, stop=stop, run_manager=run_manager, **kwargs
+            )
 
     def _get_ls_params(
         self,
