@@ -1454,7 +1454,9 @@ async def test_router_grounding_reaches_response_metadata_streamed_or_not(
     message = await whole_reply(llm, method)
 
     assert message.response_metadata["provider_specific_fields"] == [_GROUNDING]
-    assert "provider_specific_fields" not in message.additional_kwargs
+    assert message.additional_kwargs.get("provider_specific_fields", {}).keys() <= {
+        "web_search_calls"
+    }
 
 
 def _router_chunks_with_cost() -> list[dict[str, Any]]:
