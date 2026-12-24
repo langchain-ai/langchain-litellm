@@ -1421,6 +1421,35 @@ _REPEATED_FIELD_IDS = {
 }
 
 
+def _with_whole_compactions(
+    fields: Mapping[str, Any], seen: dict[tuple[str, Any], Any]
+) -> Mapping[str, Any]:
+    """One delta's provider fields, with each compaction block only once it is whole.
+
+    Claude starts a block empty and sends its summary after it. litellm repeats every
+    block so far with the start, and only newer releases do so with the summary too. A
+    block has no id to tell those repeats by, so this puts each together from its start
+    and its summary. It goes out with the first delta after them.
+    """
+    key = ("compaction_blocks", None)
+    block = seen.pop(key, None)
+    blocks = fields.get("compaction_blocks") or []
+    if not block and not blocks:
+        return fields
+    if block and (summary := fields.get("compaction_delta")):
+        blocks = []
+        if (text := summary.get("content")) is not None:
+            block = {**block, "content": (block.get("content") or "") + text}
+    elif blocks and "compaction_start" in fields:
+        blocks, block = [block] if block else [], blocks[-1]
+    elif block:
+        blocks, block = [block, *blocks], None
+    if block:
+        seen[key] = block
+    others = {name: value for name, value in fields.items() if name != key[0]}
+    return {**others, key[0]: blocks} if blocks else others
+
+
 def _with_new_entries(
     fields: Any, seen: dict[tuple[str, Any], Any], last: bool = False
 ) -> Any:
@@ -1437,6 +1466,7 @@ def _with_new_entries(
     """
     if fields and not isinstance(fields, Mapping):
         return fields
+    fields = _with_whole_compactions(fields or {}, seen) or None
     if last and (waiting := [run for run in seen.values() if run is not None]):
         fields = {"code_interpreter_results": waiting, **(fields or {})}
     if not fields or fields.keys().isdisjoint(_REPEATED_FIELD_IDS):
