@@ -12,7 +12,7 @@ import httpx
 import litellm
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
-from litellm.types.utils import CredentialItem
+from litellm.types.utils import ChoiceLogprobs, CredentialItem
 from litellm.utils import Usage
 
 from langchain_litellm._version import __version__
@@ -241,6 +241,61 @@ def test_router_create_chat_result_sets_usage_metadata() -> None:
     assert msg.usage_metadata["input_tokens"] == 12
     assert msg.usage_metadata["output_tokens"] == 8
     assert msg.usage_metadata["total_tokens"] == 20
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke"])
+@pytest.mark.parametrize("case", ["model", "dict", "absent", "none"])
+@pytest.mark.asyncio
+async def test_router_non_streaming_logprobs(method: str, case: str) -> None:
+    """Expose plain logprobs or None alongside the usual response metadata."""
+    llm = ChatLiteLLMRouter(router=make_router())
+    data = {
+        "content": [
+            {
+                "token": "hello",
+                "logprob": -0.05,
+                "bytes": [104, 101, 108, 108, 111],
+                "top_logprobs": [{"token": "hi", "logprob": -3.1, "bytes": [104, 105]}],
+            }
+        ]
+    }
+    choice: dict[str, Any] = {
+        "message": {"role": "assistant", "content": "hello"},
+        "finish_reason": "stop",
+    }
+    if case == "model":
+        choice["logprobs"] = ChoiceLogprobs.model_validate(data)
+    elif case != "absent":
+        choice["logprobs"] = data if case == "dict" else None
+    mock_response = {
+        "choices": [choice],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+    }
+
+    if method == "invoke":
+        with patch.object(llm.router, "completion", return_value=mock_response):
+            message = llm.invoke("hi", logprobs=True)
+    else:
+        with patch.object(llm.router, "acompletion", return_value=mock_response):
+            message = await llm.ainvoke("hi", logprobs=True)
+
+    assert isinstance(message, AIMessage)
+    assert message.content == "hello"
+    assert message.usage_metadata is not None
+    assert message.usage_metadata["total_tokens"] == 6
+    assert message.response_metadata["finish_reason"] == "stop"
+    assert message.response_metadata["model_provider"] == "litellm"
+    logprobs = message.response_metadata["logprobs"]
+    if case in ("absent", "none"):
+        assert logprobs is None
+    else:
+        assert isinstance(logprobs, dict)
+        assert isinstance(logprobs["content"], list)
+        token = logprobs["content"][0]
+        assert isinstance(token, dict)
+        assert isinstance(token["top_logprobs"], list)
+        assert isinstance(token["top_logprobs"][0], dict)
+        assert logprobs == data
 
 
 def _router_serving(model: str) -> litellm.Router:
@@ -1844,6 +1899,7 @@ def _completion_filling_router_metadata() -> Callable[..., Any]:
 
 
 _DELIVERED_KEYS = {
+    "logprobs",
     "model_name",
     "model_provider",
     "finish_reason",
