@@ -37,6 +37,7 @@ from langchain_litellm.chat_models.litellm import (
     _is_claude,
     _keep_reasoning_items,
     _keep_thinking_blocks,
+    _plain_data,
     _refuses_forced_tools,
     _rejoin_split_reply,
     _resolve_deployment,
@@ -1053,7 +1054,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 continue
             token_usage = output["token_usage"]
             if token_usage is not None:
-                # May be a litellm Usage model or the plain dict a caller mocked.
+                # Plain here, but an overridden _create_chat_result may keep the model.
                 usage_items = (
                     token_usage.model_dump()
                     if hasattr(token_usage, "model_dump")
@@ -1094,7 +1095,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         # The Router fills `params["metadata"]` in place with its own routing and
         # rate-limit bookkeeping. Core merges whatever is here into the message, so
         # nothing enters it that this class did not choose to name.
-        llm_output: dict[str, Any] = {token_usage_key_name: token_usage}
+        llm_output: dict[str, Any] = {token_usage_key_name: _plain_data(token_usage)}
 
         # Check standard field first, then fallback to Vertex specific field
         provider_specific_fields = response.get("provider_specific_fields")

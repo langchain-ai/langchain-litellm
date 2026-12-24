@@ -2139,7 +2139,7 @@ def test_router_is_claude_model_reads_the_deployment() -> None:
 
 
 def test_router_combine_llm_outputs_accepts_a_plain_dict_usage() -> None:
-    """`_create_chat_result` passes `response["usage"]` through unchanged."""
+    """`_create_chat_result` stores the usage as a plain dict."""
     llm = ChatLiteLLMRouter(router=make_router())
     combined = llm._combine_llm_outputs(
         [{"token_usage": {"total_tokens": 3}, "model": "gpt-4"}]

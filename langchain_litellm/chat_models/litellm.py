@@ -1211,7 +1211,7 @@ def _convert_dict_to_message(_dict: Mapping[str, Any]) -> BaseMessage:
             additional_kwargs["function_call"] = dict(_dict["function_call"])
 
         if _dict.get("tool_calls"):
-            additional_kwargs["tool_calls"] = _dict["tool_calls"]
+            additional_kwargs["tool_calls"] = _plain_data(_dict["tool_calls"])
 
             # Populate standard tool_calls attribute
             for tc in _dict["tool_calls"]:
@@ -1504,7 +1504,7 @@ def _convert_delta_to_message_chunk(
 
     tool_call_chunks = []
     if raw_tool_calls:
-        additional_kwargs["tool_calls"] = raw_tool_calls
+        additional_kwargs["tool_calls"] = _plain_data(raw_tool_calls)
         tool_call_chunks = [_tool_call_chunk(rtc) for rtc in raw_tool_calls]
 
     if role == "user" or default_class == HumanMessageChunk:
@@ -2352,14 +2352,17 @@ class ChatLiteLLM(BaseChatModel):
                 message=message,
                 generation_info={
                     "finish_reason": res.get("finish_reason"),
-                    "logprobs": res.get("logprobs"),
+                    "logprobs": _plain_data(res.get("logprobs")),
                 },
             )
             generations.append(gen)
         set_model_value = self.model
         if self.model_name is not None:
             set_model_value = self.model_name
-        llm_output = {"token_usage": token_usage, "model": set_model_value}
+        llm_output = {
+            "token_usage": _plain_data(token_usage),
+            "model": set_model_value,
+        }
         # Check standard field first, then fallback to Vertex specific field
         provider_specific_fields = response.get("provider_specific_fields")
         if not provider_specific_fields:
