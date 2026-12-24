@@ -19,6 +19,7 @@ from langchain_litellm import ChatLiteLLMRouter
 from tests.utils import (
     ROUTES_A_DEPLOYMENT_BY_ITS_OWN_MODE,
     message_item,
+    needs_chaining,
     responses_api_events,
     responses_api_reply,
     serve_http,
@@ -503,6 +504,7 @@ async def test_a_deployment_that_asks_for_chat_completions_is_named(
                     "drop use_previous_response_id to send the full history."
                 )
             ],
+            marks=needs_chaining,
             id="use_previous_response_id",
         ),
     ],

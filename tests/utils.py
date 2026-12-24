@@ -14,6 +14,7 @@ import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from litellm import Router
+from litellm.completion_extras import responses_api_bridge
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.responses import Response, ResponseStreamEvent
@@ -59,6 +60,40 @@ BRIDGES_EVERY_ROUTED_NAME = _bridges_a_routed_name_its_model_map_calls_chat()
 DROPS_STORED_INSTRUCTIONS = (
     importlib.util.find_spec("litellm.responses.stored_system_prompt") is not None
 )
+
+
+# litellm 1.112 and later refuse a completion call that continues a stored reply. Read
+# from litellm rather than the connector, whose own answer the tests check.
+REFUSES_PREVIOUS_RESPONSE_ID = hasattr(
+    importlib.import_module(
+        type(responses_api_bridge.transformation_handler).__module__
+    ),
+    "_PREVIOUS_RESPONSE_ID_UNSUPPORTED",
+)
+needs_chaining = pytest.mark.skipif(
+    REFUSES_PREVIOUS_RESPONSE_ID, reason="this litellm refuses previous_response_id"
+)
+
+
+def refuse_previous_response_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make litellm refuse a chained completion call, as 1.112 and later do unaided."""
+    if REFUSES_PREVIOUS_RESPONSE_ID:
+        return
+    handler = type(responses_api_bridge.transformation_handler)
+    transform = handler.transform_request
+
+    def refuse(self: Any, *args: Any, **kwargs: Any) -> Any:
+        sent = kwargs.get("optional_params") or {}
+        if sent.get("previous_response_id") is not None:
+            raise litellm.UnsupportedParamsError(
+                message="`previous_response_id` is only supported on the Responses API",
+                model="gpt-4o-mini",
+                llm_provider="openai",
+            )
+        return transform(self, *args, **kwargs)
+
+    monkeypatch.setattr(handler, "transform_request", refuse)
+
 
 # Where litellm keeps its rule for what a call's reasoning_effort drops from a deployment.
 EFFORT_RULE = "_deployment_params_with_request_reasoning_override"

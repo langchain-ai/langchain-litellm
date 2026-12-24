@@ -499,6 +499,30 @@ def _responses_api_gap(
     return None
 
 
+def _refuses_previous_response_id() -> bool:
+    """Whether litellm refuses a completion call that continues a stored reply.
+
+    litellm 1.112 and later do, before they build the request, so litellm is asked
+    to build one that is never sent.
+    """
+    try:
+        from litellm.completion_extras import responses_api_bridge
+
+        responses_api_bridge.transformation_handler.transform_request(
+            model="gpt-4o-mini",
+            messages=[],
+            optional_params={"previous_response_id": "resp_probe"},
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=None,
+        )
+    except litellm.UnsupportedParamsError:
+        return True
+    except Exception:  # noqa: BLE001 - the request is a stub, so other errors are not refusals
+        return False
+    return False
+
+
 def _sends_to_responses_api(model: str, provider: str) -> bool:
     """Whether litellm sends ``model`` to ``provider``'s Responses API."""
     return _responses_api_gap(model, provider) is None
@@ -1732,6 +1756,10 @@ class ChatLiteLLM(BaseChatModel):
     system prompt stored there from the instructions. A caller's own
     ``previous_response_id`` leaves the history as given.
 
+    It needs litellm below 1.112. Later releases refuse the id in completion calls,
+    so there every call raises ``ValueError``, the first included. Remove the option
+    and pass the full message history.
+
     Set it on the model: a per-call or ``model_kwargs`` value raises ``ValueError``,
     as do ``store=False`` and any fallback, since a fallback may answer from a store
     that never issued the id. On ``ChatLiteLLMRouter`` it checks the deployments
@@ -2007,6 +2035,13 @@ class ChatLiteLLM(BaseChatModel):
         use_responses_api = merged.pop("use_responses_api", None)
         if use_responses_api is None:
             use_responses_api = self.use_responses_api
+        if self.use_previous_response_id and _refuses_previous_response_id():
+            raise ValueError(
+                "use_previous_response_id=True, but this litellm refuses "
+                "previous_response_id in completion calls, so no call can continue a "
+                "stored reply. Remove use_previous_response_id and pass the full "
+                "message history, or install litellm<1.112."
+            )
         if use_responses_api or self.use_previous_response_id:
             merged["model"] = self._route_to_responses_api(merged)
 

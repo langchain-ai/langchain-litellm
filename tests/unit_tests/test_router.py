@@ -28,6 +28,7 @@ from tests.utils import (
     keep_litellm_effort_rule,
     make_router,
     message_item,
+    needs_chaining,
     responses_api_events,
     responses_api_reply,
     serve_http,
@@ -283,6 +284,7 @@ async def test_router_split_reply_keeps_its_tool_calls(
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_router_use_previous_response_id_trims_history(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -317,6 +319,7 @@ async def test_router_use_previous_response_id_trims_history(
 
 @pytest.mark.parametrize("method", ["stream", "astream"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_router_use_previous_response_id_streams_and_chains(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -384,6 +387,7 @@ def _store_test_router(*deployments: dict[str, Any], **options: Any) -> litellm.
         "different_reasoning_effort",
     ],
 )
+@needs_chaining
 def test_router_chains_deployments_sharing_a_response_store(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -455,6 +459,7 @@ def test_router_chains_deployments_sharing_a_response_store(
         ("two_azure_resources", "different API base URLs"),
     ],
 )
+@needs_chaining
 def test_router_refuses_deployments_with_different_response_stores(
     monkeypatch: pytest.MonkeyPatch, kind: str, expected_difference: str
 ) -> None:
@@ -546,6 +551,7 @@ def _named_credential_router(
     )
 
 
+@needs_chaining
 def test_router_refuses_named_credentials_with_different_stores(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -571,6 +577,7 @@ def test_router_refuses_named_credentials_with_different_stores(
     assert requests == []
 
 
+@needs_chaining
 def test_router_chains_deployments_sharing_a_named_credential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -590,6 +597,7 @@ def test_router_chains_deployments_sharing_a_named_credential(
     assert json.loads(requests[0].content)["previous_response_id"] == "resp_previous"
 
 
+@needs_chaining
 def test_router_chaining_names_each_deployment_outside_a_responses_api(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -615,6 +623,7 @@ def test_router_chaining_names_each_deployment_outside_a_responses_api(
     assert requests == []
 
 
+@needs_chaining
 def test_router_chaining_refuses_fallbacks_with_a_fix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -641,6 +650,7 @@ def test_router_chaining_refuses_fallbacks_with_a_fix(
 
 
 @pytest.mark.parametrize("source", ["deployment", "router_defaults"])
+@needs_chaining
 def test_router_rejects_store_false(
     monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
@@ -669,6 +679,7 @@ def test_router_rejects_store_false(
 
 
 @pytest.mark.parametrize("source", ["global", "environment"])
+@needs_chaining
 def test_router_refuses_litellm_proxy_for_chaining(
     monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
