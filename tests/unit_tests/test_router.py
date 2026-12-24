@@ -282,9 +282,14 @@ async def test_router_split_reply_keeps_its_tool_calls(
 
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke"])
+@pytest.mark.parametrize(
+    "call_kwargs",
+    [{}, {"previous_response_id": None}, {"previous_response_id": ""}],
+    ids=["omitted", "none", "empty"],
+)
 @pytest.mark.asyncio
 async def test_router_use_previous_response_id_trims_history(
-    monkeypatch: pytest.MonkeyPatch, method: str
+    monkeypatch: pytest.MonkeyPatch, method: str, call_kwargs: dict[str, Any]
 ) -> None:
     """Router requests keep only the turns after the latest Responses API reply."""
     requests = serve_http(monkeypatch, responses_api_reply(message_item("Fine.")))
@@ -299,9 +304,9 @@ async def test_router_use_previous_response_id_trims_history(
     ]
 
     if method == "invoke":
-        message = llm.invoke(history)
+        message = llm.invoke(history, **call_kwargs)
     else:
-        message = await llm.ainvoke(history)
+        message = await llm.ainvoke(history, **call_kwargs)
 
     payload = json.loads(requests[0].content)
     assert payload["previous_response_id"] == "resp_previous"
@@ -316,9 +321,14 @@ async def test_router_use_previous_response_id_trims_history(
 
 
 @pytest.mark.parametrize("method", ["stream", "astream"])
+@pytest.mark.parametrize(
+    "call_kwargs",
+    [{}, {"previous_response_id": None}, {"previous_response_id": ""}],
+    ids=["omitted", "none", "empty"],
+)
 @pytest.mark.asyncio
 async def test_router_use_previous_response_id_streams_and_chains(
-    monkeypatch: pytest.MonkeyPatch, method: str
+    monkeypatch: pytest.MonkeyPatch, method: str, call_kwargs: dict[str, Any]
 ) -> None:
     """A Router stream chains on the stored reply and sends only the new turn."""
     reply = responses_api_reply(message_item("Fine."))
@@ -352,12 +362,19 @@ async def test_router_use_previous_response_id_streams_and_chains(
     ]
 
     if method == "stream":
-        message = _merge(list(llm.stream(history)))
+        message = _merge(list(llm.stream(history, **call_kwargs)))
     else:
-        message = _merge([chunk async for chunk in llm.astream(history)])
+        message = _merge([chunk async for chunk in llm.astream(history, **call_kwargs)])
 
     assert json.loads(requests[0].content)["previous_response_id"] == "resp_previous"
     assert message.response_metadata["id"] == "resp_1"
+    assert json.loads(requests[0].content)["input"] == [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "How are you?"}],
+        }
+    ]
 
 
 def _store_test_router(*deployments: dict[str, Any], **options: Any) -> litellm.Router:
