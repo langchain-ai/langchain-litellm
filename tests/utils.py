@@ -15,6 +15,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from litellm import Router
 from litellm.completion_extras import responses_api_bridge
+from litellm.llms.anthropic import common_utils as anthropic_utils
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.responses import Response, ResponseStreamEvent
@@ -331,6 +332,9 @@ REPORTS_GEMINI_SEARCHES = (
     is not None
 )
 
+# litellm 1.110 and later list the calls Claude made to Anthropic's own tools.
+REPORTS_SERVER_TOOL_CALLS = hasattr(anthropic_utils, "anthropic_server_tool_calls")
+
 
 def claude_search_reply(*queries: str) -> dict[str, Any]:
     """A Claude reply that ran one web search per query before its text."""
@@ -358,12 +362,48 @@ def claude_search_reply(*queries: str) -> dict[str, Any]:
                 ],
             },
         ]
+    return _claude_reply(content, container=None)
+
+
+def claude_code_reply(*commands: str, container: str | None) -> dict[str, Any]:
+    """A Claude reply that ran each command in ``container`` before its text."""
+    content: list[dict[str, Any]] = []
+    for number, command in enumerate(commands, 1):
+        tool_id = f"srvtoolu_{number}"
+        content += [
+            {
+                "type": "server_tool_use",
+                "id": tool_id,
+                "name": "bash_code_execution",
+                "input": {"command": command},
+            },
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": tool_id,
+                "content": {
+                    "type": "bash_code_execution_result",
+                    "stdout": f"output of {command}",
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": [],
+                },
+            },
+        ]
+    return _claude_reply(content, container)
+
+
+def _claude_reply(
+    content: list[dict[str, Any]], container: str | None
+) -> dict[str, Any]:
+    """A finished Claude reply that ends in text after ``content``."""
     return {
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
         "model": "claude-sonnet-4-5",
         "content": [*content, {"type": "text", "text": "Everest."}],
+        "container": container
+        and {"id": container, "expires_at": "2026-01-01T00:00:00Z"},
         "stop_reason": "end_turn",
         "stop_sequence": None,
         "usage": {"input_tokens": 1, "output_tokens": 1},
@@ -371,12 +411,10 @@ def claude_search_reply(*queries: str) -> dict[str, Any]:
 
 
 def claude_events(reply: dict[str, Any]) -> list[dict[str, Any]]:
-    """The events Anthropic streams ``reply`` as."""
+    """The events Anthropic streams ``reply`` as, its container named only at the end."""
+    unfinished: dict[str, Any] = {"content": [], "container": None, "stop_reason": None}
     events: list[dict[str, Any]] = [
-        {
-            "type": "message_start",
-            "message": {**reply, "content": [], "stop_reason": None},
-        }
+        {"type": "message_start", "message": {**reply, **unfinished}}
     ]
     for index, block in enumerate(reply["content"]):
         opened, delta = block, None
@@ -401,7 +439,9 @@ def claude_events(reply: dict[str, Any]) -> list[dict[str, Any]]:
         *events,
         {
             "type": "message_delta",
-            "delta": {"stop_reason": reply["stop_reason"], "stop_sequence": None},
+            "delta": {
+                key: reply[key] for key in ("container", "stop_reason", "stop_sequence")
+            },
             "usage": reply["usage"],
         },
         {"type": "message_stop"},

@@ -1411,32 +1411,54 @@ def _plain_data(value: Any) -> Any:
     return value
 
 
-# The provider fields that repeat every web search so far, and what names each entry.
-_SEARCH_FIELD_IDS = {"web_search_calls": "id", "web_search_results": "tool_use_id"}
+# The provider fields that repeat every entry so far, and what names each entry.
+_REPEATED_FIELD_IDS = {
+    "web_search_calls": "id",
+    "web_search_results": "tool_use_id",
+    "tool_results": "tool_use_id",
+    "code_interpreter_results": "id",
+    "server_tool_calls": "id",
+}
 
 
-def _with_new_searches(fields: Any, reported: set[tuple[str, Any]]) -> Any:
-    """One delta's provider fields, with only the finished searches not in ``reported``.
+def _with_new_entries(
+    fields: Any, seen: dict[tuple[str, Any], Any], last: bool = False
+) -> Any:
+    """One delta's provider fields, with only the finished entries not sent before.
 
-    litellm repeats every search so far in each delta, its calls as a list for Gemini
-    and by tool id for Claude, while langchain adds up what the chunks of a stream
-    carry. So each goes out once, when it is done, in the list an unstreamed reply has.
+    litellm repeats every entry so far in each delta, web search calls as a list for
+    Gemini and by tool id for Claude, while langchain adds up what the chunks of a
+    stream carry. So each goes out once, when it is done, in the list an unstreamed
+    reply has. litellm names the container of a code run only as the reply ends, so a
+    run waits for that name, or for the ``last`` delta if the reply names none.
+
+    ``seen`` maps an entry's field and id to None once it went out, or to the entry
+    while it waits.
     """
-    if not isinstance(fields, Mapping) or fields.keys().isdisjoint(_SEARCH_FIELD_IDS):
+    if fields and not isinstance(fields, Mapping):
+        return fields
+    if last and (waiting := [run for run in seen.values() if run is not None]):
+        fields = {"code_interpreter_results": waiting, **(fields or {})}
+    if not fields or fields.keys().isdisjoint(_REPEATED_FIELD_IDS):
         return fields
     kept: dict[str, Any] = {}
     for field, entries in fields.items():
-        id_key = _SEARCH_FIELD_IDS.get(field)
-        if id_key is None or not entries:
+        if field not in _REPEATED_FIELD_IDS or not entries:
             kept[field] = entries
             continue
-        new = [
-            entry
-            for entry in (entries.values() if isinstance(entries, Mapping) else entries)
-            if entry.get("status") not in ("in_progress", "searching")
-            and (field, entry.get(id_key)) not in reported
-        ]
-        reported.update((field, entry[id_key]) for entry in new if id_key in entry)
+        new = []
+        for entry in entries.values() if isinstance(entries, Mapping) else entries:
+            entry_id = entry.get(_REPEATED_FIELD_IDS[field])
+            running = entry.get("status") in ("in_progress", "searching")
+            if running or seen.get((field, entry_id), entry) is None:
+                continue
+            waits = False
+            if entry_id is not None:
+                unnamed = entry.get("container_id") is None
+                waits = field == "code_interpreter_results" and unnamed and not last
+                seen[field, entry_id] = entry if waits else None
+            if not waits:
+                new.append(entry)
         if new:
             kept[field] = new
     return kept or None
@@ -1447,10 +1469,12 @@ def _convert_delta_to_message_chunk(
     default_class: type[BaseMessageChunk],
     thinking: _ThinkingBlockAssembler | None = None,
     reasoning: str | None = None,
-    searches: set[tuple[str, Any]] | None = None,
+    seen_entries: dict[tuple[str, Any], Any] | None = None,
+    last: bool = False,
 ) -> BaseMessageChunk:
     """``reasoning`` is the endpoint issuing this stream's reasoning items, if kept.
-    ``searches`` holds the web searches this stream already reported, by field and id."""
+    ``seen_entries`` is what `_with_new_entries` keeps for this stream, and ``last``
+    says that the reply ends with this delta."""
     # Handle both Delta objects and dicts
     if isinstance(delta, dict):
         role = delta.get("role")
@@ -1496,8 +1520,10 @@ def _convert_delta_to_message_chunk(
     if annotations := _get_field(delta, "annotations"):
         additional_kwargs["annotations"] = list(annotations)
 
-    provider_specific_fields = _with_new_searches(
-        _plain_data(provider_specific_fields), set() if searches is None else searches
+    provider_specific_fields = _with_new_entries(
+        _plain_data(provider_specific_fields),
+        {} if seen_entries is None else seen_entries,
+        last,
     )
     if provider_specific_fields is not None:
         additional_kwargs["provider_specific_fields"] = provider_specific_fields
@@ -2439,7 +2465,7 @@ class ChatLiteLLM(BaseChatModel):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
-        searches: set[tuple[str, Any]] = set()
+        seen_entries: dict[tuple[str, Any], Any] = {}
         default_chunk_class = AIMessageChunk
         first_chunk_yielded = False
         cost_named = False
@@ -2486,7 +2512,12 @@ class ChatLiteLLM(BaseChatModel):
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning, searches
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):
@@ -2547,7 +2578,7 @@ class ChatLiteLLM(BaseChatModel):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
-        searches: set[tuple[str, Any]] = set()
+        seen_entries: dict[tuple[str, Any], Any] = {}
         default_chunk_class = AIMessageChunk
         first_chunk_yielded = False
         cost_named = False
@@ -2593,7 +2624,12 @@ class ChatLiteLLM(BaseChatModel):
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning, searches
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):

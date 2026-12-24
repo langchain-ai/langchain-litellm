@@ -55,8 +55,10 @@ from tests.utils import (
     DROPS_STORED_INSTRUCTIONS,
     OPUS_4_7_THINKS_ADAPTIVELY,
     REPORTS_GEMINI_SEARCHES,
+    REPORTS_SERVER_TOOL_CALLS,
     chat_completion_events,
     chat_completion_reply,
+    claude_code_reply,
     claude_events,
     claude_search_reply,
     function_call_item,
@@ -4022,6 +4024,113 @@ async def test_claude_web_searches_are_reported_once_streamed_or_not(
     ]
 
 
+@pytest.mark.parametrize("container", ["container_1", None])
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_claude_code_runs_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str, container: str | None
+) -> None:
+    """litellm repeats every run so far in each streamed delta, and names the container
+    of the runs only when it repeats them at the end of the reply."""
+    reply = claude_code_reply("ls", "pwd", container=container)
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    message = await whole_reply(_serving(kind, "anthropic/claude-sonnet-4-5"), method)
+
+    fields = message.additional_kwargs["provider_specific_fields"]
+    assert fields["tool_results"] == [reply["content"][1], reply["content"][3]]
+    assert fields["code_interpreter_results"] == [
+        {
+            "type": "code_interpreter_call",
+            "id": tool_id,
+            "code": command,
+            "container_id": container,
+            "status": "completed",
+            "outputs": [{"type": "logs", "logs": f"output of {command}"}],
+        }
+        for tool_id, command in [("srvtoolu_1", "ls"), ("srvtoolu_2", "pwd")]
+    ]
+
+
+def _server_tool_calls(message: BaseMessage) -> list[tuple[str, str, str]]:
+    """The id, name and arguments of each call to one of Anthropic's own tools."""
+    calls = message.additional_kwargs["provider_specific_fields"]["server_tool_calls"]
+    return [
+        (call["id"], call["function"]["name"], call["function"]["arguments"])
+        for call in calls
+    ]
+
+
+@pytest.mark.skipif(
+    not REPORTS_SERVER_TOOL_CALLS, reason="this litellm lists no server tool calls"
+)
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_claude_server_tool_calls_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """litellm repeats every call so far in each streamed delta."""
+    reply = claude_code_reply("ls", "pwd", "id", container="container_1")
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    message = await whole_reply(_serving(kind, "anthropic/claude-sonnet-4-5"), method)
+
+    assert _server_tool_calls(message) == [
+        ("srvtoolu_1", "bash_code_execution", '{"command": "ls"}'),
+        ("srvtoolu_2", "bash_code_execution", '{"command": "pwd"}'),
+        ("srvtoolu_3", "bash_code_execution", '{"command": "id"}'),
+    ]
+
+
+def test_a_repeated_server_tool_call_is_not_merged_into_itself() -> None:
+    """These entries have an ``index``, by which langchain joins the strings of two."""
+    calls = [
+        {
+            "id": f"srvtoolu_{index}",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": f'{{"query": "{index}"}}'},
+            "index": index,
+        }
+        for index in range(2)
+    ]
+    seen_entries: dict[tuple[str, Any], Any] = {}
+
+    first, second = (
+        _convert_delta_to_message_chunk(
+            {"content": "", "provider_specific_fields": {"server_tool_calls": so_far}},
+            AIMessageChunk,
+            seen_entries=seen_entries,
+        )
+        for so_far in (calls[:1], calls)
+    )
+
+    merged = (first + second).additional_kwargs["provider_specific_fields"]
+    assert merged == {"server_tool_calls": calls}
+
+
+@pytest.mark.parametrize("kind", ["model", "router"])
+def test_a_streamed_code_run_shows_its_output_before_the_reply_ends(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Only the entry that names the container has to wait for the container."""
+    reply = claude_code_reply("ls", "pwd", container="container_1")
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    arrived: list[str] = []
+    for chunk in _serving(kind, "anthropic/claude-sonnet-4-5").stream("hi"):
+        arrived += chunk.additional_kwargs.get("provider_specific_fields") or {}
+        if chunk.content:
+            arrived.append("text")
+
+    watched = {"tool_results", "text", "code_interpreter_results"}
+    assert [name for name in arrived if name in watched] == [
+        "tool_results",
+        "tool_results",
+        "text",
+        "code_interpreter_results",
+    ]
+
+
 @pytest.mark.skipif(
     not REPORTS_GEMINI_SEARCHES, reason="this litellm reports no Gemini searches"
 )
@@ -4040,14 +4149,22 @@ async def test_gemini_web_searches_are_reported_once_streamed_or_not(
     assert _searches(message) == [("height", "completed"), ("name", "completed")]
 
 
-def test_a_streamed_search_without_an_id_is_passed_on() -> None:
-    """A proxy may name searches differently, and that must not end the stream."""
-    fields = {"web_search_calls": [{"query": "a"}], "web_search_results": [{"n": 1}]}
+def test_a_streamed_entry_without_an_id_is_passed_on() -> None:
+    """A proxy may name entries differently, and that must not end the stream."""
+    fields = {
+        "web_search_calls": [{"query": "a"}],
+        "web_search_results": [{"n": 1}],
+        "tool_results": [{"n": 2}],
+        "code_interpreter_results": [{"code": "ls", "container_id": None}],
+        "server_tool_calls": [{"function": {"name": "web_search"}}],
+    }
     delta = {"role": "assistant", "content": "", "provider_specific_fields": fields}
-    searches: set[tuple[str, Any]] = set()
+    seen_entries: dict[tuple[str, Any], Any] = {}
 
     chunks = [
-        _convert_delta_to_message_chunk(delta, AIMessageChunk, searches=searches)
+        _convert_delta_to_message_chunk(
+            delta, AIMessageChunk, seen_entries=seen_entries
+        )
         for _ in range(2)
     ]
 

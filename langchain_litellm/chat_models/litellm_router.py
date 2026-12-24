@@ -796,7 +796,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
-        searches: set[tuple[str, Any]] = set()
+        seen_entries: dict[tuple[str, Any], Any] = {}
         first_chunk_yielded = False
         cost_named = False
         reply_id = None
@@ -841,7 +841,12 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             finish_reason = chunk["choices"][0].get("finish_reason")
             root_metadata = _extract_root_provider_specific_fields(chunk)
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning, searches
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             # Attach usage if it exists on a content chunk
@@ -915,7 +920,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
-        searches: set[tuple[str, Any]] = set()
+        seen_entries: dict[tuple[str, Any], Any] = {}
         first_chunk_yielded = False
         cost_named = False
         reply_id = None
@@ -960,7 +965,12 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             finish_reason = chunk["choices"][0].get("finish_reason")
             root_metadata = _extract_root_provider_specific_fields(chunk)
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning, searches
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):
