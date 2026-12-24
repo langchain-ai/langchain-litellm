@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import hashlib
@@ -11,7 +12,15 @@ import logging
 import os
 import re
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from operator import itemgetter
 from typing import (
     Any,
@@ -27,7 +36,19 @@ from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
     CallbackManagerForLLMRun,
 )
-from langchain_core.exceptions import OutputParserException
+from langchain_core.exceptions import (
+    ContextOverflowError,
+    ModelAPIError,
+    ModelAuthenticationError,
+    ModelConnectionError,
+    ModelError,
+    ModelInvalidRequestError,
+    ModelNotFoundError,
+    ModelPermissionDeniedError,
+    ModelRateLimitError,
+    ModelTimeoutError,
+    OutputParserException,
+)
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.language_models.base import LangSmithParams
 from langchain_core.language_models.chat_models import (
@@ -1159,6 +1180,142 @@ def _create_retry_decorator(
     )
 
 
+# litellm's errors, most specific first, as the standard error each one is. Timeout
+# subclasses openai's connection error, and the context-window error is a bad request.
+_MODEL_ERRORS: tuple[
+    tuple[type[Exception] | tuple[type[Exception], ...], type[ModelError]], ...
+] = (
+    (litellm.ContextWindowExceededError, ContextOverflowError),
+    (litellm.Timeout, ModelTimeoutError),
+    (litellm.APIConnectionError, ModelConnectionError),
+    (litellm.AuthenticationError, ModelAuthenticationError),
+    (litellm.PermissionDeniedError, ModelPermissionDeniedError),
+    (litellm.NotFoundError, ModelNotFoundError),
+    (litellm.RateLimitError, ModelRateLimitError),
+    (
+        (litellm.BadRequestError, litellm.UnprocessableEntityError),
+        ModelInvalidRequestError,
+    ),
+    (
+        (
+            litellm.InternalServerError,
+            litellm.ServiceUnavailableError,
+            litellm.BadGatewayError,
+        ),
+        ModelAPIError,
+    ),
+)
+
+# litellm's generic ``APIError`` carries the provider's status.
+_MODEL_ERRORS_BY_STATUS: dict[int, type[ModelError]] = {
+    400: ModelInvalidRequestError,
+    401: ModelAuthenticationError,
+    403: ModelPermissionDeniedError,
+    404: ModelNotFoundError,
+    422: ModelInvalidRequestError,
+    429: ModelRateLimitError,
+}
+
+
+def _model_error_type(error: Exception) -> type[ModelError] | None:
+    """The standard error ``error`` is, or ``None`` when it is not one of litellm's
+    provider errors (or already a standard one)."""
+    if isinstance(error, ModelError):
+        return None
+    for litellm_errors, model_error in _MODEL_ERRORS:
+        if isinstance(error, litellm_errors):
+            return model_error
+    status = getattr(error, "status_code", None)
+    if not isinstance(error, litellm.APIError) or not isinstance(status, int):
+        return None
+    return ModelAPIError if status >= 500 else _MODEL_ERRORS_BY_STATUS.get(status)
+
+
+# One class per pair, so every error of a kind is of the same class.
+_CLASSIFIED_ERROR_TYPES: dict[
+    tuple[type[Exception], type[ModelError]], type[Exception]
+] = {}
+
+
+def _classified_error_type(
+    litellm_error: type[Exception], model_error: type[ModelError]
+) -> type[Exception]:
+    """``litellm_error`` that is also ``model_error``, under the same name, so code that
+    catches either keeps working, as langchain-core asks of provider integrations."""
+    key = (litellm_error, model_error)
+    classified = _CLASSIFIED_ERROR_TYPES.get(key)
+    if classified is None:
+        classified = _CLASSIFIED_ERROR_TYPES.setdefault(
+            key,
+            type(
+                litellm_error.__name__,
+                (litellm_error, model_error),
+                {"__module__": __name__, "__reduce__": _reduce_classified_error},
+            ),
+        )
+    return classified
+
+
+def _reduce_classified_error(error: Exception) -> tuple[Any, ...]:
+    litellm_error, model_error = type(error).__bases__
+    return (
+        _restore_classified_error,
+        (litellm_error, model_error, error.args, error.__dict__),
+    )
+
+
+def _restore_classified_error(
+    litellm_error: type[Exception],
+    model_error: type[ModelError],
+    args: tuple[Any, ...],
+    state: dict[str, Any],
+) -> Exception:
+    """The classified error, rebuilt without litellm's constructor (it takes required
+    arguments that ``args`` does not hold)."""
+    classified = _classified_error_type(litellm_error, model_error)
+    error = classified.__new__(classified)
+    error.args = args
+    error.__dict__.update(state)
+    return error
+
+
+def _as_model_error(error: Exception) -> Exception:
+    """``error`` as its standard type as well, with every attribute it had; ``error``
+    itself when it has none."""
+    model_error = _model_error_type(error)
+    if model_error is None:
+        return error
+    return _restore_classified_error(
+        type(error), model_error, error.args, error.__dict__
+    )
+
+
+@contextlib.contextmanager
+def _raising_model_errors() -> Iterator[None]:
+    try:
+        yield
+    except Exception as error:
+        classified = _as_model_error(error)
+        if classified is error:
+            raise
+        raise classified from error
+
+
+def _stream_raising_model_errors(stream: Iterable[Any]) -> Iterator[Any]:
+    """``stream``, whose errors while it is read (a streamed call may only reach the
+    provider then) are raised as the standard ones too."""
+    with _raising_model_errors():
+        yield from stream
+
+
+async def _astream_raising_model_errors(
+    stream: AsyncIterable[Any],
+) -> AsyncIterator[Any]:
+    with _raising_model_errors():
+        async for chunk in stream:
+            yield chunk
+
+
 def _reasoning_summary(items: Any) -> str | None:
     """Join original reasoning summaries without inventing separators, as streaming does."""
     if not isinstance(items, list):
@@ -2126,7 +2283,11 @@ class ChatLiteLLM(BaseChatModel):
         def _completion_with_retry(**kwargs: Any) -> Any:
             return self.client.completion(**kwargs)
 
-        return _completion_with_retry(**kwargs)
+        with _raising_model_errors():
+            response = _completion_with_retry(**kwargs)
+        return (
+            _stream_raising_model_errors(response) if kwargs.get("stream") else response
+        )
 
     async def acompletion_with_retry(
         self, run_manager: AsyncCallbackManagerForLLMRun | None = None, **kwargs: Any
@@ -2138,7 +2299,13 @@ class ChatLiteLLM(BaseChatModel):
         async def _completion_with_retry(**kwargs: Any) -> Any:
             return await self.client.acompletion(**kwargs)
 
-        return await _completion_with_retry(**kwargs)
+        with _raising_model_errors():
+            response = await _completion_with_retry(**kwargs)
+        return (
+            _astream_raising_model_errors(response)
+            if kwargs.get("stream")
+            else response
+        )
 
     @model_validator(mode="after")
     def _set_litellm_version(self) -> Self:
