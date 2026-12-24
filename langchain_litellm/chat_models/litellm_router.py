@@ -22,7 +22,6 @@ from langchain_core.messages import (
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from litellm.router_utils.fallback_event_handlers import get_fallback_model_group
-from pydantic import TypeAdapter
 
 from langchain_litellm.chat_models.litellm import (
     _FALLBACK_SETTINGS,
@@ -51,8 +50,6 @@ from langchain_litellm.chat_models.litellm import (
     _stream_cost_metadata,
     _ThinkingBlockAssembler,
 )
-
-_plain_data = TypeAdapter(Any).dump_python
 
 
 def _without_none(params: Mapping[str, Any]) -> dict[str, Any]:
