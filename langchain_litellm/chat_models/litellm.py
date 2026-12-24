@@ -499,6 +499,30 @@ def _responses_api_gap(
     return None
 
 
+def _refuses_previous_response_id() -> bool:
+    """Whether litellm refuses a completion call that continues a stored reply.
+
+    litellm 1.112 and later do, before they build the request, so litellm is asked
+    to build one that is never sent.
+    """
+    try:
+        from litellm.completion_extras import responses_api_bridge
+
+        responses_api_bridge.transformation_handler.transform_request(
+            model="gpt-4o-mini",
+            messages=[],
+            optional_params={"previous_response_id": "resp_probe"},
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=None,
+        )
+    except litellm.UnsupportedParamsError:
+        return True
+    except Exception:  # noqa: BLE001 - the request is a stub, so other errors are not refusals
+        return False
+    return False
+
+
 def _sends_to_responses_api(model: str, provider: str) -> bool:
     """Whether litellm sends ``model`` to ``provider``'s Responses API."""
     return _responses_api_gap(model, provider) is None
@@ -1187,7 +1211,7 @@ def _convert_dict_to_message(_dict: Mapping[str, Any]) -> BaseMessage:
             additional_kwargs["function_call"] = dict(_dict["function_call"])
 
         if _dict.get("tool_calls"):
-            additional_kwargs["tool_calls"] = _dict["tool_calls"]
+            additional_kwargs["tool_calls"] = _plain_data(_dict["tool_calls"])
 
             # Populate standard tool_calls attribute
             for tc in _dict["tool_calls"]:
@@ -1279,7 +1303,9 @@ def _convert_dict_to_message(_dict: Mapping[str, Any]) -> BaseMessage:
             provider_specific_fields = _dict.get("vertex_ai_grounding_metadata")
 
         if provider_specific_fields:
-            additional_kwargs["provider_specific_fields"] = provider_specific_fields
+            additional_kwargs["provider_specific_fields"] = _plain_data(
+                provider_specific_fields
+            )
 
         return AIMessage(
             content=content,
@@ -1374,13 +1400,81 @@ def _tool_call_chunk(raw: Any) -> ToolCallChunk:
     )
 
 
+def _plain_data(value: Any) -> Any:
+    """``value`` with the SDK objects in it dumped: langchain cannot load them again."""
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, Mapping):
+        return {key: _plain_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_data(item) for item in value]
+    return value
+
+
+# The provider fields that repeat every entry so far, and what names each entry.
+_REPEATED_FIELD_IDS = {
+    "web_search_calls": "id",
+    "web_search_results": "tool_use_id",
+    "tool_results": "tool_use_id",
+    "code_interpreter_results": "id",
+    "server_tool_calls": "id",
+}
+
+
+def _with_new_entries(
+    fields: Any, seen: dict[tuple[str, Any], Any], last: bool = False
+) -> Any:
+    """One delta's provider fields, with only the finished entries not sent before.
+
+    litellm repeats every entry so far in each delta, web search calls as a list for
+    Gemini and by tool id for Claude, while langchain adds up what the chunks of a
+    stream carry. So each goes out once, when it is done, in the list an unstreamed
+    reply has. litellm names the container of a code run only as the reply ends, so a
+    run waits for that name, or for the ``last`` delta if the reply names none.
+
+    ``seen`` maps an entry's field and id to None once it went out, or to the entry
+    while it waits.
+    """
+    if fields and not isinstance(fields, Mapping):
+        return fields
+    if last and (waiting := [run for run in seen.values() if run is not None]):
+        fields = {"code_interpreter_results": waiting, **(fields or {})}
+    if not fields or fields.keys().isdisjoint(_REPEATED_FIELD_IDS):
+        return fields
+    kept: dict[str, Any] = {}
+    for field, entries in fields.items():
+        if field not in _REPEATED_FIELD_IDS or not entries:
+            kept[field] = entries
+            continue
+        new = []
+        for entry in entries.values() if isinstance(entries, Mapping) else entries:
+            entry_id = entry.get(_REPEATED_FIELD_IDS[field])
+            running = entry.get("status") in ("in_progress", "searching")
+            if running or seen.get((field, entry_id), entry) is None:
+                continue
+            waits = False
+            if entry_id is not None:
+                unnamed = entry.get("container_id") is None
+                waits = field == "code_interpreter_results" and unnamed and not last
+                seen[field, entry_id] = entry if waits else None
+            if not waits:
+                new.append(entry)
+        if new:
+            kept[field] = new
+    return kept or None
+
+
 def _convert_delta_to_message_chunk(
     delta: Delta | dict[str, Any],
     default_class: type[BaseMessageChunk],
     thinking: _ThinkingBlockAssembler | None = None,
     reasoning: str | None = None,
+    seen_entries: dict[tuple[str, Any], Any] | None = None,
+    last: bool = False,
 ) -> BaseMessageChunk:
-    """``reasoning`` is the endpoint issuing this stream's reasoning items, if kept."""
+    """``reasoning`` is the endpoint issuing this stream's reasoning items, if kept.
+    ``seen_entries`` is what `_with_new_entries` keeps for this stream, and ``last``
+    says that the reply ends with this delta."""
     # Handle both Delta objects and dicts
     if isinstance(delta, dict):
         role = delta.get("role")
@@ -1426,12 +1520,17 @@ def _convert_delta_to_message_chunk(
     if annotations := _get_field(delta, "annotations"):
         additional_kwargs["annotations"] = list(annotations)
 
+    provider_specific_fields = _with_new_entries(
+        _plain_data(provider_specific_fields),
+        {} if seen_entries is None else seen_entries,
+        last,
+    )
     if provider_specific_fields is not None:
         additional_kwargs["provider_specific_fields"] = provider_specific_fields
 
     tool_call_chunks = []
     if raw_tool_calls:
-        additional_kwargs["tool_calls"] = raw_tool_calls
+        additional_kwargs["tool_calls"] = _plain_data(raw_tool_calls)
         tool_call_chunks = [_tool_call_chunk(rtc) for rtc in raw_tool_calls]
 
     if role == "user" or default_class == HumanMessageChunk:
@@ -1732,6 +1831,10 @@ class ChatLiteLLM(BaseChatModel):
     system prompt stored there from the instructions. A caller's own
     ``previous_response_id`` leaves the history as given.
 
+    It needs litellm below 1.112. Later releases refuse the id in completion calls,
+    so there every call raises ``ValueError``, the first included. Remove the option
+    and pass the full message history.
+
     Set it on the model: a per-call or ``model_kwargs`` value raises ``ValueError``,
     as do ``store=False`` and any fallback, since a fallback may answer from a store
     that never issued the id. On ``ChatLiteLLMRouter`` it checks the deployments
@@ -2007,6 +2110,13 @@ class ChatLiteLLM(BaseChatModel):
         use_responses_api = merged.pop("use_responses_api", None)
         if use_responses_api is None:
             use_responses_api = self.use_responses_api
+        if self.use_previous_response_id and _refuses_previous_response_id():
+            raise ValueError(
+                "use_previous_response_id=True, but this litellm refuses "
+                "previous_response_id in completion calls, so no call can continue a "
+                "stored reply. Remove use_previous_response_id and pass the full "
+                "message history, or install litellm<1.112."
+            )
         if use_responses_api or self.use_previous_response_id:
             merged["model"] = self._route_to_responses_api(merged)
 
@@ -2268,14 +2378,17 @@ class ChatLiteLLM(BaseChatModel):
                 message=message,
                 generation_info={
                     "finish_reason": res.get("finish_reason"),
-                    "logprobs": res.get("logprobs"),
+                    "logprobs": _plain_data(res.get("logprobs")),
                 },
             )
             generations.append(gen)
         set_model_value = self.model
         if self.model_name is not None:
             set_model_value = self.model_name
-        llm_output = {"token_usage": token_usage, "model": set_model_value}
+        llm_output = {
+            "token_usage": _plain_data(token_usage),
+            "model": set_model_value,
+        }
         # Check standard field first, then fallback to Vertex specific field
         provider_specific_fields = response.get("provider_specific_fields")
         if not provider_specific_fields:
@@ -2352,6 +2465,7 @@ class ChatLiteLLM(BaseChatModel):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
+        seen_entries: dict[tuple[str, Any], Any] = {}
         default_chunk_class = AIMessageChunk
         first_chunk_yielded = False
         cost_named = False
@@ -2398,7 +2512,12 @@ class ChatLiteLLM(BaseChatModel):
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):
@@ -2459,6 +2578,7 @@ class ChatLiteLLM(BaseChatModel):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
+        seen_entries: dict[tuple[str, Any], Any] = {}
         default_chunk_class = AIMessageChunk
         first_chunk_yielded = False
         cost_named = False
@@ -2504,7 +2624,12 @@ class ChatLiteLLM(BaseChatModel):
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):

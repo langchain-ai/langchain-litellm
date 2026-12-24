@@ -14,6 +14,8 @@ import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from litellm import Router
+from litellm.completion_extras import responses_api_bridge
+from litellm.llms.anthropic import common_utils as anthropic_utils
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.responses import Response, ResponseStreamEvent
@@ -59,6 +61,40 @@ BRIDGES_EVERY_ROUTED_NAME = _bridges_a_routed_name_its_model_map_calls_chat()
 DROPS_STORED_INSTRUCTIONS = (
     importlib.util.find_spec("litellm.responses.stored_system_prompt") is not None
 )
+
+
+# litellm 1.112 and later refuse a completion call that continues a stored reply. Read
+# from litellm rather than the connector, whose own answer the tests check.
+REFUSES_PREVIOUS_RESPONSE_ID = hasattr(
+    importlib.import_module(
+        type(responses_api_bridge.transformation_handler).__module__
+    ),
+    "_PREVIOUS_RESPONSE_ID_UNSUPPORTED",
+)
+needs_chaining = pytest.mark.skipif(
+    REFUSES_PREVIOUS_RESPONSE_ID, reason="this litellm refuses previous_response_id"
+)
+
+
+def refuse_previous_response_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make litellm refuse a chained completion call, as 1.112 and later do unaided."""
+    if REFUSES_PREVIOUS_RESPONSE_ID:
+        return
+    handler = type(responses_api_bridge.transformation_handler)
+    transform = handler.transform_request
+
+    def refuse(self: Any, *args: Any, **kwargs: Any) -> Any:
+        sent = kwargs.get("optional_params") or {}
+        if sent.get("previous_response_id") is not None:
+            raise litellm.UnsupportedParamsError(
+                message="`previous_response_id` is only supported on the Responses API",
+                model="gpt-4o-mini",
+                llm_provider="openai",
+            )
+        return transform(self, *args, **kwargs)
+
+    monkeypatch.setattr(handler, "transform_request", refuse)
+
 
 # Where litellm keeps its rule for what a call's reasoning_effort drops from a deployment.
 EFFORT_RULE = "_deployment_params_with_request_reasoning_override"
@@ -286,7 +322,130 @@ def gemini_reply(text: str, grounding: dict[str, Any]) -> dict[str, Any]:
             "candidatesTokenCount": 1,
             "totalTokenCount": 2,
         },
+        "responseId": "reply-1",
     }
+
+
+# litellm 1.112 and later report the searches Gemini ran beside its grounding.
+REPORTS_GEMINI_SEARCHES = (
+    importlib.util.find_spec("litellm.llms.vertex_ai.gemini.web_search_calls")
+    is not None
+)
+
+# litellm 1.110 and later list the calls Claude made to Anthropic's own tools.
+REPORTS_SERVER_TOOL_CALLS = hasattr(anthropic_utils, "anthropic_server_tool_calls")
+
+
+def claude_search_reply(*queries: str) -> dict[str, Any]:
+    """A Claude reply that ran one web search per query before its text."""
+    content: list[dict[str, Any]] = []
+    for query in queries:
+        tool_id = f"srvtoolu_{query}"
+        content += [
+            {
+                "type": "server_tool_use",
+                "id": tool_id,
+                "name": "web_search",
+                "input": {"query": query},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": tool_id,
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": f"https://example.com/{query}",
+                        "title": query,
+                        "encrypted_content": "E",
+                        "page_age": None,
+                    }
+                ],
+            },
+        ]
+    return _claude_reply(content, container=None)
+
+
+def claude_code_reply(*commands: str, container: str | None) -> dict[str, Any]:
+    """A Claude reply that ran each command in ``container`` before its text."""
+    content: list[dict[str, Any]] = []
+    for number, command in enumerate(commands, 1):
+        tool_id = f"srvtoolu_{number}"
+        content += [
+            {
+                "type": "server_tool_use",
+                "id": tool_id,
+                "name": "bash_code_execution",
+                "input": {"command": command},
+            },
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": tool_id,
+                "content": {
+                    "type": "bash_code_execution_result",
+                    "stdout": f"output of {command}",
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": [],
+                },
+            },
+        ]
+    return _claude_reply(content, container)
+
+
+def _claude_reply(
+    content: list[dict[str, Any]], container: str | None
+) -> dict[str, Any]:
+    """A finished Claude reply that ends in text after ``content``."""
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [*content, {"type": "text", "text": "Everest."}],
+        "container": container
+        and {"id": container, "expires_at": "2026-01-01T00:00:00Z"},
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
+def claude_events(reply: dict[str, Any]) -> list[dict[str, Any]]:
+    """The events Anthropic streams ``reply`` as, its container named only at the end."""
+    unfinished: dict[str, Any] = {"content": [], "container": None, "stop_reason": None}
+    events: list[dict[str, Any]] = [
+        {"type": "message_start", "message": {**reply, **unfinished}}
+    ]
+    for index, block in enumerate(reply["content"]):
+        opened, delta = block, None
+        if block["type"] == "server_tool_use":
+            opened = {**block, "input": {}}
+            delta = {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(block["input"]),
+            }
+        elif block["type"] == "text":
+            opened = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": block["text"]}
+        events.append(
+            {"type": "content_block_start", "index": index, "content_block": opened}
+        )
+        if delta is not None:
+            events.append(
+                {"type": "content_block_delta", "index": index, "delta": delta}
+            )
+        events.append({"type": "content_block_stop", "index": index})
+    return [
+        *events,
+        {
+            "type": "message_delta",
+            "delta": {
+                key: reply[key] for key in ("container", "stop_reason", "stop_sequence")
+            },
+            "usage": reply["usage"],
+        },
+        {"type": "message_stop"},
+    ]
 
 
 async def whole_reply(llm: BaseChatModel, method: str, **kwargs: Any) -> BaseMessage:

@@ -21,9 +21,11 @@ import pytest
 from langchain.chat_models import init_chat_model
 from langchain_core.caches import InMemoryCache
 from langchain_core.exceptions import OutputParserException
+from langchain_core.load import dumps, loads
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
+    BaseMessage,
     ChatMessage,
     HumanMessage,
     SystemMessage,
@@ -32,7 +34,7 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import Tool
 from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function
-from openai.types.responses import ResponseItemList
+from openai.types.responses import ResponseFunctionWebSearch, ResponseItemList
 from pydantic import BaseModel, ValidationError
 
 # first-party
@@ -52,13 +54,20 @@ from tests.utils import (
     BRIDGES_EVERY_ROUTED_NAME,
     DROPS_STORED_INSTRUCTIONS,
     OPUS_4_7_THINKS_ADAPTIVELY,
+    REPORTS_GEMINI_SEARCHES,
+    REPORTS_SERVER_TOOL_CALLS,
     chat_completion_events,
     chat_completion_reply,
+    claude_code_reply,
+    claude_events,
+    claude_search_reply,
     function_call_item,
     gemini_reply,
     make_router,
     message_item,
+    needs_chaining,
     reasoning_item,
+    refuse_previous_response_id,
     responses_api_events,
     responses_api_reply,
     serve_http,
@@ -836,6 +845,7 @@ async def test_a_split_reply_keeps_its_tool_calls(
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_use_previous_response_id_trims_history_and_reaches_responses_api(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -868,6 +878,7 @@ async def test_use_previous_response_id_trims_history_and_reaches_responses_api(
 
 @pytest.mark.parametrize("method", ["stream", "astream"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_use_previous_response_id_streams_and_chains(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -1047,6 +1058,7 @@ def _posted_to_responses(requests: list[httpx.Request]) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "system", [SystemMessage("Rules"), ChatMessage(role="system", content="Rules")]
 )
+@needs_chaining
 def test_use_previous_response_id_resends_system_instructions(
     monkeypatch: pytest.MonkeyPatch, kind: str, system: Any
 ) -> None:
@@ -1152,6 +1164,29 @@ def test_use_previous_response_id_rejects_model_kwargs_flag() -> None:
     )
 
 
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_use_previous_response_id_raises_where_litellm_refuses_the_id(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """The first call raises before any request, since no later one could chain."""
+    refuse_previous_response_id(monkeypatch)
+    requests = serve_http(monkeypatch, responses_api_reply(message_item("ok")))
+    llm = _chaining_llm(kind)
+
+    with pytest.raises(ValueError) as exc_info:
+        await whole_reply(llm, method)
+
+    assert str(exc_info.value) == (
+        "use_previous_response_id=True, but this litellm refuses "
+        "previous_response_id in completion calls, so no call can continue a "
+        "stored reply. Remove use_previous_response_id and pass the full message "
+        "history, or install litellm<1.112."
+    )
+    assert requests == []
+
+
+@needs_chaining
 def test_use_previous_response_id_rejects_store_false() -> None:
     """Chaining needs stored replies, so store=False is refused."""
     llm = ChatLiteLLM(
@@ -1171,6 +1206,7 @@ def test_use_previous_response_id_rejects_store_false() -> None:
     )
 
 
+@needs_chaining
 def test_use_previous_response_id_rejects_extra_body_store_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1194,6 +1230,7 @@ def test_use_previous_response_id_rejects_extra_body_store_false(
     assert requests == []
 
 
+@needs_chaining
 def test_use_previous_response_id_rejects_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1218,6 +1255,7 @@ def test_use_previous_response_id_rejects_fallbacks(
     assert requests == []
 
 
+@needs_chaining
 def test_use_previous_response_id_rejects_global_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3940,7 +3978,223 @@ async def test_grounding_reaches_response_metadata_streamed_or_not(
     message = await whole_reply(llm, method)
 
     assert message.response_metadata["provider_specific_fields"] == [_GROUNDING]
-    assert "provider_specific_fields" not in message.additional_kwargs
+    # Newer litellm reports the searches here, but never the grounding itself.
+    fields = message.additional_kwargs.get("provider_specific_fields", {})
+    assert fields.keys() <= {"web_search_calls"}
+
+
+def _serving(kind: str, model: str) -> ChatLiteLLM:
+    """``model``, called directly or through a Router over one deployment."""
+    if kind == "model":
+        return ChatLiteLLM(model=model, api_key="k")
+    deployment = {"model": model, "api_key": "k"}
+    return ChatLiteLLMRouter(
+        router=litellm.Router(
+            model_list=[{"model_name": "group", "litellm_params": deployment}]
+        ),
+        model_name="group",
+    )
+
+
+def _searches(message: BaseMessage) -> list[tuple[str, str]]:
+    """The query and status of each web search call the message reports."""
+    calls = message.additional_kwargs["provider_specific_fields"]["web_search_calls"]
+    assert all(type(call) is dict for call in calls), "calls must be plain data"
+    return [(call["action"]["query"], call["status"]) for call in calls]
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_claude_web_searches_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """litellm repeats every search so far, by tool id, in each streamed delta."""
+    reply = claude_search_reply("height", "name")
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    message = await whole_reply(_serving(kind, "anthropic/claude-sonnet-4-5"), method)
+
+    assert _searches(message) == [("height", "completed"), ("name", "completed")]
+    results = message.additional_kwargs["provider_specific_fields"][
+        "web_search_results"
+    ]
+    assert [result["tool_use_id"] for result in results] == [
+        "srvtoolu_height",
+        "srvtoolu_name",
+    ]
+
+
+@pytest.mark.parametrize("container", ["container_1", None])
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_claude_code_runs_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str, container: str | None
+) -> None:
+    """litellm repeats every run so far in each streamed delta, and names the container
+    of the runs only when it repeats them at the end of the reply."""
+    reply = claude_code_reply("ls", "pwd", container=container)
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    message = await whole_reply(_serving(kind, "anthropic/claude-sonnet-4-5"), method)
+
+    fields = message.additional_kwargs["provider_specific_fields"]
+    assert fields["tool_results"] == [reply["content"][1], reply["content"][3]]
+    assert fields["code_interpreter_results"] == [
+        {
+            "type": "code_interpreter_call",
+            "id": tool_id,
+            "code": command,
+            "container_id": container,
+            "status": "completed",
+            "outputs": [{"type": "logs", "logs": f"output of {command}"}],
+        }
+        for tool_id, command in [("srvtoolu_1", "ls"), ("srvtoolu_2", "pwd")]
+    ]
+
+
+def _server_tool_calls(message: BaseMessage) -> list[tuple[str, str, str]]:
+    """The id, name and arguments of each call to one of Anthropic's own tools."""
+    calls = message.additional_kwargs["provider_specific_fields"]["server_tool_calls"]
+    return [
+        (call["id"], call["function"]["name"], call["function"]["arguments"])
+        for call in calls
+    ]
+
+
+@pytest.mark.skipif(
+    not REPORTS_SERVER_TOOL_CALLS, reason="this litellm lists no server tool calls"
+)
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_claude_server_tool_calls_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """litellm repeats every call so far in each streamed delta."""
+    reply = claude_code_reply("ls", "pwd", "id", container="container_1")
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    message = await whole_reply(_serving(kind, "anthropic/claude-sonnet-4-5"), method)
+
+    assert _server_tool_calls(message) == [
+        ("srvtoolu_1", "bash_code_execution", '{"command": "ls"}'),
+        ("srvtoolu_2", "bash_code_execution", '{"command": "pwd"}'),
+        ("srvtoolu_3", "bash_code_execution", '{"command": "id"}'),
+    ]
+
+
+def test_a_repeated_server_tool_call_is_not_merged_into_itself() -> None:
+    """These entries have an ``index``, by which langchain joins the strings of two."""
+    calls = [
+        {
+            "id": f"srvtoolu_{index}",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": f'{{"query": "{index}"}}'},
+            "index": index,
+        }
+        for index in range(2)
+    ]
+    seen_entries: dict[tuple[str, Any], Any] = {}
+
+    first, second = (
+        _convert_delta_to_message_chunk(
+            {"content": "", "provider_specific_fields": {"server_tool_calls": so_far}},
+            AIMessageChunk,
+            seen_entries=seen_entries,
+        )
+        for so_far in (calls[:1], calls)
+    )
+
+    merged = (first + second).additional_kwargs["provider_specific_fields"]
+    assert merged == {"server_tool_calls": calls}
+
+
+@pytest.mark.parametrize("kind", ["model", "router"])
+def test_a_streamed_code_run_shows_its_output_before_the_reply_ends(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Only the entry that names the container has to wait for the container."""
+    reply = claude_code_reply("ls", "pwd", container="container_1")
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    arrived: list[str] = []
+    for chunk in _serving(kind, "anthropic/claude-sonnet-4-5").stream("hi"):
+        arrived += chunk.additional_kwargs.get("provider_specific_fields") or {}
+        if chunk.content:
+            arrived.append("text")
+
+    watched = {"tool_results", "text", "code_interpreter_results"}
+    assert [name for name in arrived if name in watched] == [
+        "tool_results",
+        "tool_results",
+        "text",
+        "code_interpreter_results",
+    ]
+
+
+@pytest.mark.skipif(
+    not REPORTS_GEMINI_SEARCHES, reason="this litellm reports no Gemini searches"
+)
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_gemini_web_searches_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """litellm repeats every search so far, as a list, in each streamed delta."""
+    grounding = {**_GROUNDING, "webSearchQueries": ["height", "name"]}
+    reply = gemini_reply("Everest.", grounding)
+    serve_http(monkeypatch, reply, [reply, reply, reply])
+
+    message = await whole_reply(_serving(kind, "gemini/gemini-2.5-flash"), method)
+
+    assert _searches(message) == [("height", "completed"), ("name", "completed")]
+
+
+def test_a_streamed_entry_without_an_id_is_passed_on() -> None:
+    """A proxy may name entries differently, and that must not end the stream."""
+    fields = {
+        "web_search_calls": [{"query": "a"}],
+        "web_search_results": [{"n": 1}],
+        "tool_results": [{"n": 2}],
+        "code_interpreter_results": [{"code": "ls", "container_id": None}],
+        "server_tool_calls": [{"function": {"name": "web_search"}}],
+    }
+    delta = {"role": "assistant", "content": "", "provider_specific_fields": fields}
+    seen_entries: dict[tuple[str, Any], Any] = {}
+
+    chunks = [
+        _convert_delta_to_message_chunk(
+            delta, AIMessageChunk, seen_entries=seen_entries
+        )
+        for _ in range(2)
+    ]
+
+    assert [c.additional_kwargs["provider_specific_fields"] for c in chunks] == [
+        fields,
+        fields,
+    ]
+
+
+def test_provider_fields_become_plain_data_and_leave_the_response_alone() -> None:
+    """langchain can save an SDK object in a message but not load it again."""
+    call = ResponseFunctionWebSearch.model_validate(
+        {
+            "id": "ws_1",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "height"},
+        }
+    )
+    fields = {"web_search_calls": [call], "nested": {"calls": (call,)}, "n": 1}
+
+    message = _convert_dict_to_message(
+        {"role": "assistant", "content": "ok", "provider_specific_fields": fields}
+    )
+
+    kept = message.additional_kwargs["provider_specific_fields"]
+    plain = call.model_dump()
+    assert kept == {"web_search_calls": [plain], "nested": {"calls": [plain]}, "n": 1}
+    assert loads(dumps(message), allowed_objects="all") == message
+    assert fields["web_search_calls"] == [call]
 
 
 # ── Responses API routing ──────────────────────────────────────────────────────
@@ -4614,6 +4868,7 @@ def test_use_responses_api_keeps_its_own_cache_entries() -> None:
     ]
 
 
+@needs_chaining
 def test_use_previous_response_id_keeps_its_own_cache_entries() -> None:
     """A flag-off cached reply must not answer a call that chains Responses turns."""
     cache = InMemoryCache()
@@ -4657,6 +4912,7 @@ def test_use_responses_api_refuses_a_provider_without_one() -> None:
     completion.assert_not_called()
 
 
+@needs_chaining
 def test_use_previous_response_id_refusal_explains_unsupported_model() -> None:
     """The error names the unsupported route and a working alternative."""
     llm = ChatLiteLLM(
@@ -4680,6 +4936,7 @@ def test_use_previous_response_id_refusal_explains_unsupported_model() -> None:
     completion.assert_not_called()
 
 
+@needs_chaining
 def test_use_previous_response_id_refuses_a_deployment_id() -> None:
     """litellm puts a deployment_id in place of the routed model, whichever flag
     routes the call, so the error names the flag that did."""
@@ -4799,6 +5056,7 @@ def test_use_responses_api_refuses_a_name_litellm_would_send_as_another_model(
     completion.assert_not_called()
 
 
+@needs_chaining
 def test_use_previous_response_id_refuses_a_name_litellm_would_send_as_another_model() -> (
     None
 ):
@@ -4880,6 +5138,7 @@ def test_behind_a_proxy_the_flag_changes_the_endpoint_not_the_model(
             "use_previous_response_id",
             "Chain an OpenAI or Azure Responses model, or drop "
             "use_previous_response_id to send the full history.",
+            marks=needs_chaining,
             id="use_previous_response_id",
         ),
     ],
