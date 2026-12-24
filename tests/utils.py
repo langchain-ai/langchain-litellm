@@ -286,7 +286,91 @@ def gemini_reply(text: str, grounding: dict[str, Any]) -> dict[str, Any]:
             "candidatesTokenCount": 1,
             "totalTokenCount": 2,
         },
+        "responseId": "reply-1",
     }
+
+
+# litellm 1.112 and later report the searches Gemini ran beside its grounding.
+REPORTS_GEMINI_SEARCHES = (
+    importlib.util.find_spec("litellm.llms.vertex_ai.gemini.web_search_calls")
+    is not None
+)
+
+
+def claude_search_reply(*queries: str) -> dict[str, Any]:
+    """A Claude reply that ran one web search per query before its text."""
+    content: list[dict[str, Any]] = []
+    for query in queries:
+        tool_id = f"srvtoolu_{query}"
+        content += [
+            {
+                "type": "server_tool_use",
+                "id": tool_id,
+                "name": "web_search",
+                "input": {"query": query},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": tool_id,
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": f"https://example.com/{query}",
+                        "title": query,
+                        "encrypted_content": "E",
+                        "page_age": None,
+                    }
+                ],
+            },
+        ]
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [*content, {"type": "text", "text": "Everest."}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
+def claude_events(reply: dict[str, Any]) -> list[dict[str, Any]]:
+    """The events Anthropic streams ``reply`` as."""
+    events: list[dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": {**reply, "content": [], "stop_reason": None},
+        }
+    ]
+    for index, block in enumerate(reply["content"]):
+        opened, delta = block, None
+        if block["type"] == "server_tool_use":
+            opened = {**block, "input": {}}
+            delta = {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(block["input"]),
+            }
+        elif block["type"] == "text":
+            opened = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": block["text"]}
+        events.append(
+            {"type": "content_block_start", "index": index, "content_block": opened}
+        )
+        if delta is not None:
+            events.append(
+                {"type": "content_block_delta", "index": index, "delta": delta}
+            )
+        events.append({"type": "content_block_stop", "index": index})
+    return [
+        *events,
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": reply["stop_reason"], "stop_sequence": None},
+            "usage": reply["usage"],
+        },
+        {"type": "message_stop"},
+    ]
 
 
 async def whole_reply(llm: BaseChatModel, method: str, **kwargs: Any) -> BaseMessage:

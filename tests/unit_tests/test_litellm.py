@@ -21,9 +21,11 @@ import pytest
 from langchain.chat_models import init_chat_model
 from langchain_core.caches import InMemoryCache
 from langchain_core.exceptions import OutputParserException
+from langchain_core.load import dumps, loads
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
+    BaseMessage,
     ChatMessage,
     HumanMessage,
     SystemMessage,
@@ -32,7 +34,7 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import Tool
 from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function
-from openai.types.responses import ResponseItemList
+from openai.types.responses import ResponseFunctionWebSearch, ResponseItemList
 from pydantic import BaseModel, ValidationError
 
 # first-party
@@ -52,8 +54,11 @@ from tests.utils import (
     BRIDGES_EVERY_ROUTED_NAME,
     DROPS_STORED_INSTRUCTIONS,
     OPUS_4_7_THINKS_ADAPTIVELY,
+    REPORTS_GEMINI_SEARCHES,
     chat_completion_events,
     chat_completion_reply,
+    claude_events,
+    claude_search_reply,
     function_call_item,
     gemini_reply,
     make_router,
@@ -3940,7 +3945,108 @@ async def test_grounding_reaches_response_metadata_streamed_or_not(
     message = await whole_reply(llm, method)
 
     assert message.response_metadata["provider_specific_fields"] == [_GROUNDING]
-    assert "provider_specific_fields" not in message.additional_kwargs
+    # Newer litellm reports the searches here, but never the grounding itself.
+    fields = message.additional_kwargs.get("provider_specific_fields", {})
+    assert fields.keys() <= {"web_search_calls"}
+
+
+def _serving(kind: str, model: str) -> ChatLiteLLM:
+    """``model``, called directly or through a Router over one deployment."""
+    if kind == "model":
+        return ChatLiteLLM(model=model, api_key="k")
+    deployment = {"model": model, "api_key": "k"}
+    return ChatLiteLLMRouter(
+        router=litellm.Router(
+            model_list=[{"model_name": "group", "litellm_params": deployment}]
+        ),
+        model_name="group",
+    )
+
+
+def _searches(message: BaseMessage) -> list[tuple[str, str]]:
+    """The query and status of each web search call the message reports."""
+    calls = message.additional_kwargs["provider_specific_fields"]["web_search_calls"]
+    assert all(type(call) is dict for call in calls), "calls must be plain data"
+    return [(call["action"]["query"], call["status"]) for call in calls]
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_claude_web_searches_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """litellm repeats every search so far, by tool id, in each streamed delta."""
+    reply = claude_search_reply("height", "name")
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    message = await whole_reply(_serving(kind, "anthropic/claude-sonnet-4-5"), method)
+
+    assert _searches(message) == [("height", "completed"), ("name", "completed")]
+    results = message.additional_kwargs["provider_specific_fields"][
+        "web_search_results"
+    ]
+    assert [result["tool_use_id"] for result in results] == [
+        "srvtoolu_height",
+        "srvtoolu_name",
+    ]
+
+
+@pytest.mark.skipif(
+    not REPORTS_GEMINI_SEARCHES, reason="this litellm reports no Gemini searches"
+)
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_gemini_web_searches_are_reported_once_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """litellm repeats every search so far, as a list, in each streamed delta."""
+    grounding = {**_GROUNDING, "webSearchQueries": ["height", "name"]}
+    reply = gemini_reply("Everest.", grounding)
+    serve_http(monkeypatch, reply, [reply, reply, reply])
+
+    message = await whole_reply(_serving(kind, "gemini/gemini-2.5-flash"), method)
+
+    assert _searches(message) == [("height", "completed"), ("name", "completed")]
+
+
+def test_a_streamed_search_without_an_id_is_passed_on() -> None:
+    """A proxy may name searches differently, and that must not end the stream."""
+    fields = {"web_search_calls": [{"query": "a"}], "web_search_results": [{"n": 1}]}
+    delta = {"role": "assistant", "content": "", "provider_specific_fields": fields}
+    searches: set[tuple[str, Any]] = set()
+
+    chunks = [
+        _convert_delta_to_message_chunk(delta, AIMessageChunk, searches=searches)
+        for _ in range(2)
+    ]
+
+    assert [c.additional_kwargs["provider_specific_fields"] for c in chunks] == [
+        fields,
+        fields,
+    ]
+
+
+def test_provider_fields_become_plain_data_and_leave_the_response_alone() -> None:
+    """langchain can save an SDK object in a message but not load it again."""
+    call = ResponseFunctionWebSearch.model_validate(
+        {
+            "id": "ws_1",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "height"},
+        }
+    )
+    fields = {"web_search_calls": [call], "nested": {"calls": (call,)}, "n": 1}
+
+    message = _convert_dict_to_message(
+        {"role": "assistant", "content": "ok", "provider_specific_fields": fields}
+    )
+
+    kept = message.additional_kwargs["provider_specific_fields"]
+    plain = call.model_dump()
+    assert kept == {"web_search_calls": [plain], "nested": {"calls": [plain]}, "n": 1}
+    assert loads(dumps(message), allowed_objects="all") == message
+    assert fields["web_search_calls"] == [call]
 
 
 # ── Responses API routing ──────────────────────────────────────────────────────
