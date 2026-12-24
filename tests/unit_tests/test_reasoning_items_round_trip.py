@@ -29,6 +29,7 @@ from tests.utils import (
     chat_completion_reply,
     function_call_item,
     message_item,
+    needs_chaining,
     reasoning_item,
     responses_api_events,
     responses_api_reply,
@@ -211,6 +212,7 @@ def test_a_tool_loop_sends_the_reasoning_item_back(
 
 
 @pytest.mark.parametrize("kind", ["base", "router"])
+@needs_chaining
 def test_a_chained_reply_keeps_its_encrypted_reasoning_item(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -237,6 +239,7 @@ def test_a_chained_reply_keeps_its_encrypted_reasoning_item(
 
 
 @pytest.mark.parametrize("kind", ["base", "router"])
+@needs_chaining
 def test_an_explicit_response_id_does_not_replay_full_history_reasoning(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:

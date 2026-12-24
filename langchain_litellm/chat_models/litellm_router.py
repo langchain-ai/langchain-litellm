@@ -243,7 +243,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
     provider, base and credentials, including any a named credential supplies. A
     chained call may land on any deployment, and only the store that issued its id
     holds that reply. It raises under a litellm proxy too, since the proxy picks
-    the store.
+    the store, and on litellm 1.112 and later, which refuse the id.
 
     Example:
         .. code-block:: python

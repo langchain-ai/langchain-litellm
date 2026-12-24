@@ -58,7 +58,9 @@ from tests.utils import (
     gemini_reply,
     make_router,
     message_item,
+    needs_chaining,
     reasoning_item,
+    refuse_previous_response_id,
     responses_api_events,
     responses_api_reply,
     serve_http,
@@ -836,6 +838,7 @@ async def test_a_split_reply_keeps_its_tool_calls(
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_use_previous_response_id_trims_history_and_reaches_responses_api(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -868,6 +871,7 @@ async def test_use_previous_response_id_trims_history_and_reaches_responses_api(
 
 @pytest.mark.parametrize("method", ["stream", "astream"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_use_previous_response_id_streams_and_chains(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -1047,6 +1051,7 @@ def _posted_to_responses(requests: list[httpx.Request]) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "system", [SystemMessage("Rules"), ChatMessage(role="system", content="Rules")]
 )
+@needs_chaining
 def test_use_previous_response_id_resends_system_instructions(
     monkeypatch: pytest.MonkeyPatch, kind: str, system: Any
 ) -> None:
@@ -1152,6 +1157,29 @@ def test_use_previous_response_id_rejects_model_kwargs_flag() -> None:
     )
 
 
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_use_previous_response_id_raises_where_litellm_refuses_the_id(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str
+) -> None:
+    """The first call raises before any request, since no later one could chain."""
+    refuse_previous_response_id(monkeypatch)
+    requests = serve_http(monkeypatch, responses_api_reply(message_item("ok")))
+    llm = _chaining_llm(kind)
+
+    with pytest.raises(ValueError) as exc_info:
+        await whole_reply(llm, method)
+
+    assert str(exc_info.value) == (
+        "use_previous_response_id=True, but this litellm refuses "
+        "previous_response_id in completion calls, so no call can continue a "
+        "stored reply. Remove use_previous_response_id and pass the full message "
+        "history, or install litellm<1.112."
+    )
+    assert requests == []
+
+
+@needs_chaining
 def test_use_previous_response_id_rejects_store_false() -> None:
     """Chaining needs stored replies, so store=False is refused."""
     llm = ChatLiteLLM(
@@ -1171,6 +1199,7 @@ def test_use_previous_response_id_rejects_store_false() -> None:
     )
 
 
+@needs_chaining
 def test_use_previous_response_id_rejects_extra_body_store_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1194,6 +1223,7 @@ def test_use_previous_response_id_rejects_extra_body_store_false(
     assert requests == []
 
 
+@needs_chaining
 def test_use_previous_response_id_rejects_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1218,6 +1248,7 @@ def test_use_previous_response_id_rejects_fallbacks(
     assert requests == []
 
 
+@needs_chaining
 def test_use_previous_response_id_rejects_global_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4614,6 +4645,7 @@ def test_use_responses_api_keeps_its_own_cache_entries() -> None:
     ]
 
 
+@needs_chaining
 def test_use_previous_response_id_keeps_its_own_cache_entries() -> None:
     """A flag-off cached reply must not answer a call that chains Responses turns."""
     cache = InMemoryCache()
@@ -4657,6 +4689,7 @@ def test_use_responses_api_refuses_a_provider_without_one() -> None:
     completion.assert_not_called()
 
 
+@needs_chaining
 def test_use_previous_response_id_refusal_explains_unsupported_model() -> None:
     """The error names the unsupported route and a working alternative."""
     llm = ChatLiteLLM(
@@ -4680,6 +4713,7 @@ def test_use_previous_response_id_refusal_explains_unsupported_model() -> None:
     completion.assert_not_called()
 
 
+@needs_chaining
 def test_use_previous_response_id_refuses_a_deployment_id() -> None:
     """litellm puts a deployment_id in place of the routed model, whichever flag
     routes the call, so the error names the flag that did."""
@@ -4799,6 +4833,7 @@ def test_use_responses_api_refuses_a_name_litellm_would_send_as_another_model(
     completion.assert_not_called()
 
 
+@needs_chaining
 def test_use_previous_response_id_refuses_a_name_litellm_would_send_as_another_model() -> (
     None
 ):
@@ -4880,6 +4915,7 @@ def test_behind_a_proxy_the_flag_changes_the_endpoint_not_the_model(
             "use_previous_response_id",
             "Chain an OpenAI or Azure Responses model, or drop "
             "use_previous_response_id to send the full history.",
+            marks=needs_chaining,
             id="use_previous_response_id",
         ),
     ],
