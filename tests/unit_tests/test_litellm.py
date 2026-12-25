@@ -276,6 +276,114 @@ def test_tool_calls_partition_valid_and_invalid_arguments() -> None:
     assert [tc["name"] for tc in message.invalid_tool_calls] == ["broken"]
 
 
+def test_answered_invalid_tool_call_is_echoed_back() -> None:
+    """An invalid tool call answered by a ToolMessage must be echoed back.
+
+    Dropping the call leaves an orphaned tool response, causing the provider
+    to reject the request and preventing the agent from recovering.
+    """
+    message = _convert_dict_to_message(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "bad",
+                    "type": "function",
+                    "function": {"name": "broken", "arguments": "{oops"},
+                }
+            ],
+        }
+    )
+
+    llm = ChatLiteLLM(model="gpt-4o", api_key="k")
+    messages = [
+        HumanMessage(content="go"),
+        message,
+        ToolMessage(content="Malformed arguments", tool_call_id="bad", status="error"),
+    ]
+
+    message_dicts, _ = llm._create_message_dicts(messages, None)
+    sent = message_dicts[1]["tool_calls"]
+
+    assert sent == [
+        {
+            "id": "bad",
+            "type": "function",
+            "function": {"name": "broken", "arguments": "{}"},
+        }
+    ]
+
+
+def test_unanswered_invalid_tool_call_is_not_echoed_back() -> None:
+    """Invalid tool calls without a matching ToolMessage must remain omitted."""
+    message = _convert_dict_to_message(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "bad",
+                    "type": "function",
+                    "function": {"name": "broken", "arguments": "{oops"},
+                }
+            ],
+        }
+    )
+
+    llm = ChatLiteLLM(model="gpt-4o", api_key="k")
+    messages = [
+        HumanMessage(content="go"),
+        message,
+    ]
+
+    message_dicts, _ = llm._create_message_dicts(messages, None)
+
+    assert "tool_calls" not in message_dicts[1]
+
+
+def test_answered_invalid_tool_call_in_mixed_turn() -> None:
+    """Preserving an answered invalid call must not affect valid tool calls."""
+    message = _convert_dict_to_message(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "ok",
+                    "type": "function",
+                    "function": {"name": "with_args", "arguments": '{"x": 1}'},
+                },
+                {
+                    "id": "bad",
+                    "type": "function",
+                    "function": {"name": "broken", "arguments": "{oops"},
+                },
+                {
+                    "id": "unanswered",
+                    "type": "function",
+                    "function": {"name": "broken", "arguments": "{oops"},
+                },
+            ],
+        }
+    )
+
+    llm = ChatLiteLLM(model="gpt-4o", api_key="k")
+    messages = [
+        HumanMessage(content="go"),
+        message,
+        ToolMessage(content="result", tool_call_id="ok"),
+        ToolMessage(content="Malformed arguments", tool_call_id="bad", status="error"),
+    ]
+
+    message_dicts, _ = llm._create_message_dicts(messages, None)
+    sent = message_dicts[1]["tool_calls"]
+
+    assert [tc["id"] for tc in sent] == ["ok", "bad"]
+    assert sent[0]["function"] == {"name": "with_args", "arguments": '{"x": 1}'}
+    assert sent[1]["function"] == {"name": "broken", "arguments": "{}"}
+
+
 @pytest.fixture
 def _no_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep key resolution independent of the developer's own environment."""

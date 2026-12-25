@@ -1755,7 +1755,11 @@ def _collapse_text_only_content(content: list[Any]) -> str | list[Any]:
     ]
 
 
-def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
+def _convert_message_to_dict(
+    message: BaseMessage,
+    *,
+    answered_tool_call_ids: set[str] | None = None,
+) -> dict[str, Any]:
     # Capture the original content from the message
     content = message.content
 
@@ -1839,12 +1843,26 @@ def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
                 _lc_tool_call_to_openai_tool_call(tc, custom=tc["name"] in custom_tools)
                 for tc in message.tool_calls
             ]
-        # A call that failed to parse was never dispatched, so it must not go back:
-        # the provider fails the same parse on the same raw arguments.
+        # Avoid sending raw malformed tool call arguments back to the provider.
         elif (
             "tool_calls" in message.additional_kwargs and not message.invalid_tool_calls
         ):
             message_dict["tool_calls"] = message.additional_kwargs["tool_calls"]
+
+        # Include only answered invalid tool calls with valid JSON arguments.
+        if answered_tool_call_ids:
+            for tc in message.invalid_tool_calls:
+                if tc["id"] in answered_tool_call_ids:
+                    message_dict.setdefault("tool_calls", []).append(
+                        {
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["name"],
+                                "arguments": "{}",
+                            },
+                        }
+                    )
         # Read by OpenAI-compatible reasoning providers and Gemini. litellm never
         # builds an Anthropic or Bedrock thinking block from it: see thinking_blocks.
         if "reasoning_content" in message.additional_kwargs:
@@ -2556,7 +2574,13 @@ class ChatLiteLLM(BaseChatModel):
             if "stop" in params:
                 raise ValueError("`stop` found in both the input and default params.")
             params["stop"] = stop
-        message_dicts = [_convert_message_to_dict(m) for m in messages]
+        answered_tool_call_ids = {
+            m.tool_call_id for m in messages if isinstance(m, ToolMessage)
+        }
+        message_dicts = [
+            _convert_message_to_dict(m, answered_tool_call_ids=answered_tool_call_ids)
+            for m in messages
+        ]
         return message_dicts, params
 
     def _messages_for_request(
