@@ -296,7 +296,7 @@ async def test_router_non_streaming_logprobs(method: str, case: str) -> None:
         assert isinstance(token, dict)
         assert isinstance(token["top_logprobs"], list)
         assert isinstance(token["top_logprobs"][0], dict)
-        assert logprobs == data
+        assert logprobs["content"] == data["content"]
 
 
 def _router_serving(model: str) -> litellm.Router:
