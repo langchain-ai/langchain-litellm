@@ -206,6 +206,7 @@ _NON_ROUTING_PARAMS = (
     "litellm_trace_id",
     # Request options of the Anthropic and Bedrock formats themselves.
     "context_management",
+    "compaction",
     "cache_control",
     "cache_control_injection_points",
     "speed",
@@ -806,6 +807,19 @@ def _replayable_blocks(
             "Not replaying a turn's thinking blocks: another endpoint signed them."
         )
         return []
+    # Claude signed the turn with its summary in place. It compacts only before it
+    # replies or after a server tool, and litellm puts every summary first.
+    if _compaction_blocks(message) and (
+        "provider_specific_fields" not in message_dict
+        or any(
+            message.additional_kwargs["provider_specific_fields"].get(name)
+            for name in _REPEATED_FIELD_IDS
+        )
+    ):
+        logger.debug(
+            "Not replaying a turn's thinking blocks: its summary is held back or moved."
+        )
+        return []
     blocks = _signed_thinking_blocks(stored)
     # litellm rebuilds a turn as its thinking, then its text, then its tool calls. A
     # reply stops at its one tool call, so blocks before it alone keep their order.
@@ -861,6 +875,90 @@ def _replayable_turns(
     if litellm_may_drop_thinking and not last_tool_call_replays:
         return {}
     return replayable
+
+
+def _compaction_blocks(message: BaseMessage) -> list[dict[str, Any]]:
+    """The summaries Claude wrote into this turn, if any."""
+    fields = message.additional_kwargs.get("provider_specific_fields")
+    blocks = fields.get("compaction_blocks") if isinstance(fields, Mapping) else None
+    if not isinstance(message, AIMessage) or not isinstance(blocks, list):
+        return []
+    return [block for block in blocks if isinstance(block, dict)]
+
+
+def _asks_for_compaction(params: Mapping[str, Any]) -> bool:
+    """Whether litellm sends the header Claude needs to take an unsigned block.
+
+    It does for a compaction edit, in Anthropic's form or in OpenAI's.
+    """
+    edits = params.get("context_management")
+    if isinstance(edits, Mapping):
+        edits = edits.get("edits")
+    return isinstance(edits, list) and any(
+        _get_field(edit, "type") in ("compact_20260112", "compaction") for edit in edits
+    )
+
+
+def _drops_compaction(params: Mapping[str, Any]) -> bool:
+    """Whether litellm calls Bedrock's Converse API, which has no compaction.
+
+    It does for Claude on Bedrock unless the model name says ``invoke/``.
+    """
+    name = (_aliased(params.get("model")) or "").lower()
+    provider = params.get("custom_llm_provider") or name.partition("/")[0]
+    on_bedrock = provider == "bedrock" or _BEDROCK_CLAUDE_ID.match(name) is not None
+    return on_bedrock and "invoke/" not in name
+
+
+def _attach_compaction_blocks(
+    messages: Sequence[BaseMessage],
+    message_dicts: list[dict[str, Any]],
+    endpoint_for: Callable[[bool], str | None],
+) -> None:
+    """Send the summaries Claude wrote back to it with the turns that hold them.
+
+    A signed block replaces the turns it sums up, so Claude takes it only as the first
+    thing in the conversation and then takes no other. An unsigned one follows the turns
+    it sums up. ``endpoint_for`` names the endpoint that takes a signed block, or an
+    unsigned one, if any does. A block held back costs nothing while those turns are
+    still there, so only one that opens the conversation warns.
+    """
+    if len(messages) != len(message_dicts):
+        return
+    turns = [
+        index
+        for index, message_dict in enumerate(message_dicts)
+        if message_dict.get("role") not in _SYSTEM_ROLES
+    ]
+    held = {index: _compaction_blocks(messages[index]) for index in turns}
+    if not any(held.values()):
+        return
+    opening = held[turns[0]]
+    signed = [block for block in opening if block.get("signature")]
+    sent: dict[int, list[dict[str, Any]]] = {}
+    if endpoint_for(bool(signed)) is None:
+        if any(block.get("content") for block in opening):
+            logger.warning(
+                "Not sending the compaction block this conversation opens with, so the "
+                "model does not see the summary of the turns before it. Claude takes "
+                "the block only on a request that can reach no other provider nor "
+                "Bedrock's Converse API and, unless the block is signed, that asks for "
+                "compaction in context_management."
+            )
+    elif signed:
+        sent = {turns[0]: signed}
+    else:
+        sent = {
+            index: [block for block in blocks if not block.get("signature")]
+            for index, blocks in held.items()
+        }
+    for index, blocks in sent.items():
+        if blocks:
+            fields = {"compaction_blocks": blocks}
+            message_dict = {**message_dicts[index], "provider_specific_fields": fields}
+            # litellm writes placeholder text into an empty string.
+            message_dict["content"] = message_dict.get("content") or None
+            message_dicts[index] = message_dict
 
 
 def _attach_thinking_blocks(
@@ -2184,6 +2282,12 @@ class ChatLiteLLM(BaseChatModel):
             ),
         )
 
+    def _compacting_endpoint(self, params: dict[str, Any], signed: bool) -> str | None:
+        """The one endpoint this request reaches, when it takes a compaction block."""
+        if _drops_compaction(params) or not (signed or _asks_for_compaction(params)):
+            return None
+        return ChatLiteLLM._thinking_endpoint(self, params)
+
     def _reasoning_endpoint(self, params: dict[str, Any]) -> str | None:
         """The one endpoint and key this request reaches, when it replays reasoning
         items. ``params`` must be the merged per-call params."""
@@ -2231,6 +2335,11 @@ class ChatLiteLLM(BaseChatModel):
     ) -> tuple[str, str] | None:
         """Replay what this request may carry back; say how to store its reply's."""
         endpoint = self._thinking_endpoint(params)
+        _attach_compaction_blocks(
+            messages,
+            message_dicts,
+            functools.partial(self._compacting_endpoint, params),
+        )
         sent_with = params if endpoint is None else self._replay_params(params)
         legacy = (
             None if endpoint is None else self._thinking_endpoint(params, legacy=True)
