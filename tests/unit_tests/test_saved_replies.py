@@ -158,13 +158,13 @@ async def test_raw_tool_calls_are_plain_dicts(
 
 
 @pytest.mark.parametrize("mode", ["invoke", "ainvoke"])
+@pytest.mark.parametrize("kind", KINDS)
 async def test_logprobs_are_plain_dicts(
-    monkeypatch: pytest.MonkeyPatch, mode: str
+    monkeypatch: pytest.MonkeyPatch, kind: str, mode: str
 ) -> None:
-    """Only the base class reports them."""
     serve_http(monkeypatch, *_logprobs())
 
-    message = await whole_reply(_model("base"), mode)
+    message = await whole_reply(_model(kind), mode)
 
     logprobs = message.response_metadata["logprobs"]
     assert type(logprobs) is dict

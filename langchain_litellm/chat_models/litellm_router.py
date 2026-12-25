@@ -1103,7 +1103,10 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 message.usage_metadata = usage_metadata
             gen = ChatGeneration(
                 message=message,
-                generation_info={"finish_reason": res.get("finish_reason")},
+                generation_info={
+                    "finish_reason": res.get("finish_reason"),
+                    "logprobs": _plain_data(res.get("logprobs")),
+                },
             )
             generations.append(gen)
         # The Router fills `params["metadata"]` in place with its own routing and
