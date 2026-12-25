@@ -51,7 +51,7 @@ Every editor below reads `.editorconfig`, and each committed config runs the ruf
 
 ## Releases
 
-release-please keeps a release PR open and updates it on every push to `main`. Only feat, fix, perf, revert and breaking changes cut a release. Below 1.0, feat and breaking changes bump the minor version and the rest bump the patch. Merging the release PR tags the release. The Release workflow then publishes to PyPI through trusted publishing once a maintainer approves the `pypi` environment.
+release-please keeps a release PR open and updates it on every push to `main`. Only feat, fix, perf, revert and breaking changes cut a release. Below 1.0, feat and breaking changes bump the minor version and the rest bump the patch. Merging the release PR tags the release. The Release workflow then builds the package in a job that cannot publish, with the build tools `uv.lock` pins. A second job uploads those files to PyPI through trusted publishing once a maintainer approves the `pypi` environment.
 
 ## Claude Code
 
