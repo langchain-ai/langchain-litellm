@@ -73,7 +73,33 @@ def _logprobs() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return reply, events
 
 
-REPLIES = {"text": _text, "tool-call": _tool_call, "logprobs": _logprobs}
+def _logprobs_by_token() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Two tokens, each streamed in a chunk of its own, as OpenAI sends them."""
+    tokens: list[dict[str, Any]] = [
+        {"token": text, "logprob": logprob, "bytes": None, "top_logprobs": []}
+        for text, logprob in (("Hel", -0.1), ("lo", -0.2))
+    ]
+    reply = chat_completion_reply("Hello", usage=USAGE)
+    reply["choices"][0]["logprobs"] = {"content": tokens, "refusal": None}
+    streamed = [{"content": [token], "refusal": None} for token in tokens]
+    return reply, _events_with_logprobs(*streamed)
+
+
+def _events_with_logprobs(first: Any, second: Any) -> list[dict[str, Any]]:
+    """The text "Hello" in two chunks that carry ``first`` and ``second``."""
+    opening, *rest = chat_completion_events("Hel", USAGE)
+    closing = chat_completion_events("lo", USAGE)[0]
+    opening["choices"][0]["logprobs"] = first
+    closing["choices"][0]["logprobs"] = second
+    return [opening, closing, *rest]
+
+
+REPLIES = {
+    "text": _text,
+    "tool-call": _tool_call,
+    "logprobs": _logprobs,
+    "logprobs-by-token": _logprobs_by_token,
+}
 KINDS = ["base", "router"]
 MODES = ["invoke", "ainvoke", "stream", "astream"]
 
@@ -171,6 +197,49 @@ async def test_logprobs_are_plain_dicts(
     [token] = logprobs["content"]
     assert type(token) is dict
     assert (token["token"], token["logprob"]) == ("ok", -0.1)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_stream_reports_the_logprobs_of_every_token(
+    monkeypatch: pytest.MonkeyPatch, kind: str, mode: str
+) -> None:
+    """The joined chunks list the tokens the unstreamed reply lists."""
+    serve_http(monkeypatch, *_logprobs_by_token())
+    unstreamed = await whole_reply(_model(kind), "invoke")
+
+    streamed = await whole_reply(_model(kind, streaming=True), mode)
+
+    logprobs = streamed.response_metadata["logprobs"]
+    assert [token["token"] for token in logprobs["content"]] == ["Hel", "lo"]
+    assert logprobs == unstreamed.response_metadata["logprobs"]
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_stream_without_logprobs_does_not_name_them(
+    monkeypatch: pytest.MonkeyPatch, kind: str, mode: str
+) -> None:
+    serve_http(monkeypatch, *_text())
+
+    message = await whole_reply(_model(kind, streaming=True), mode)
+
+    assert "logprobs" not in message.response_metadata
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_stream_with_a_number_for_logprobs_still_joins(
+    monkeypatch: pytest.MonkeyPatch, kind: str, mode: str
+) -> None:
+    """Together streams one per chunk, and langchain refuses to join two numbers."""
+    reply = chat_completion_reply("Hello", usage=USAGE)
+    serve_http(monkeypatch, reply, _events_with_logprobs(-0.1, -0.2))
+
+    message = await whole_reply(_model(kind, streaming=True), mode)
+
+    assert message.content == "Hello"
+    assert "logprobs" not in message.response_metadata
 
 
 class _SavingCache(BaseCache):

@@ -48,6 +48,7 @@ from langchain_litellm.chat_models.litellm import (
     _sends_to_responses_api,
     _sent_base,
     _stream_cost_metadata,
+    _stream_logprobs,
     _ThinkingBlockAssembler,
 )
 
@@ -843,6 +844,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             delta = chunk["choices"][0]["delta"]
             # Read before `chunk` is rebound from the raw mapping to the message.
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
             chunk = _convert_delta_to_message_chunk(
                 delta,
@@ -872,6 +874,9 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):
@@ -967,6 +972,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             delta = chunk["choices"][0]["delta"]
             # Read before `chunk` is rebound from the raw mapping to the message.
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
             chunk = _convert_delta_to_message_chunk(
                 delta,
@@ -995,6 +1001,9 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):
