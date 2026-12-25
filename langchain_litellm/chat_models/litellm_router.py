@@ -338,6 +338,10 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             params, partial(super()._thinking_endpoint, legacy=legacy)
         )
 
+    def _compacting_endpoint(self, params: dict[str, Any], signed: bool) -> str | None:
+        resolve = partial(super()._compacting_endpoint, signed=signed)
+        return self._group_endpoint(params, resolve)
+
     def _reasoning_endpoint(self, params: dict[str, Any]) -> str | None:
         return self._group_endpoint(params, super()._reasoning_endpoint)
 
