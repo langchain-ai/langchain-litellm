@@ -37,6 +37,7 @@ from langchain_litellm.chat_models.litellm import (
     _is_claude,
     _keep_reasoning_items,
     _keep_thinking_blocks,
+    _plain_data,
     _refuses_forced_tools,
     _rejoin_split_reply,
     _resolve_deployment,
@@ -47,6 +48,7 @@ from langchain_litellm.chat_models.litellm import (
     _sends_to_responses_api,
     _sent_base,
     _stream_cost_metadata,
+    _stream_logprobs,
     _ThinkingBlockAssembler,
 )
 
@@ -243,7 +245,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
     provider, base and credentials, including any a named credential supplies. A
     chained call may land on any deployment, and only the store that issued its id
     holds that reply. It raises under a litellm proxy too, since the proxy picks
-    the store.
+    the store, and on litellm 1.112 and later, which refuse the id.
 
     Example:
         .. code-block:: python
@@ -336,6 +338,10 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         return self._group_endpoint(
             params, partial(super()._thinking_endpoint, legacy=legacy)
         )
+
+    def _compacting_endpoint(self, params: dict[str, Any], signed: bool) -> str | None:
+        resolve = partial(super()._compacting_endpoint, signed=signed)
+        return self._group_endpoint(params, resolve)
 
     def _reasoning_endpoint(self, params: dict[str, Any]) -> str | None:
         return self._group_endpoint(params, super()._reasoning_endpoint)
@@ -795,6 +801,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
+        seen_entries: dict[tuple[str, Any], Any] = {}
         first_chunk_yielded = False
         cost_named = False
         reply_id = None
@@ -837,9 +844,15 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             delta = chunk["choices"][0]["delta"]
             # Read before `chunk` is rebound from the raw mapping to the message.
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             # Attach usage if it exists on a content chunk
@@ -861,6 +874,9 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):
@@ -913,6 +929,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
+        seen_entries: dict[tuple[str, Any], Any] = {}
         first_chunk_yielded = False
         cost_named = False
         reply_id = None
@@ -955,9 +972,15 @@ class ChatLiteLLMRouter(ChatLiteLLM):
             delta = chunk["choices"][0]["delta"]
             # Read before `chunk` is rebound from the raw mapping to the message.
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):
@@ -978,6 +1001,9 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):
@@ -1051,7 +1077,7 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 continue
             token_usage = output["token_usage"]
             if token_usage is not None:
-                # May be a litellm Usage model or the plain dict a caller mocked.
+                # Plain here, but an overridden _create_chat_result may keep the model.
                 usage_items = (
                     token_usage.model_dump()
                     if hasattr(token_usage, "model_dump")
@@ -1086,13 +1112,16 @@ class ChatLiteLLMRouter(ChatLiteLLM):
                 message.usage_metadata = usage_metadata
             gen = ChatGeneration(
                 message=message,
-                generation_info={"finish_reason": res.get("finish_reason")},
+                generation_info={
+                    "finish_reason": res.get("finish_reason"),
+                    "logprobs": _plain_data(res.get("logprobs")),
+                },
             )
             generations.append(gen)
         # The Router fills `params["metadata"]` in place with its own routing and
         # rate-limit bookkeeping. Core merges whatever is here into the message, so
         # nothing enters it that this class did not choose to name.
-        llm_output: dict[str, Any] = {token_usage_key_name: token_usage}
+        llm_output: dict[str, Any] = {token_usage_key_name: _plain_data(token_usage)}
 
         # Check standard field first, then fallback to Vertex specific field
         provider_specific_fields = response.get("provider_specific_fields")

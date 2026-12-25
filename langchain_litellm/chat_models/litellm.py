@@ -206,6 +206,7 @@ _NON_ROUTING_PARAMS = (
     "litellm_trace_id",
     # Request options of the Anthropic and Bedrock formats themselves.
     "context_management",
+    "compaction",
     "cache_control",
     "cache_control_injection_points",
     "speed",
@@ -499,6 +500,30 @@ def _responses_api_gap(
     return None
 
 
+def _refuses_previous_response_id() -> bool:
+    """Whether litellm refuses a completion call that continues a stored reply.
+
+    litellm 1.112 and later do, before they build the request, so litellm is asked
+    to build one that is never sent.
+    """
+    try:
+        from litellm.completion_extras import responses_api_bridge
+
+        responses_api_bridge.transformation_handler.transform_request(
+            model="gpt-4o-mini",
+            messages=[],
+            optional_params={"previous_response_id": "resp_probe"},
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=None,
+        )
+    except litellm.UnsupportedParamsError:
+        return True
+    except Exception:  # noqa: BLE001 - the request is a stub, so other errors are not refusals
+        return False
+    return False
+
+
 def _sends_to_responses_api(model: str, provider: str) -> bool:
     """Whether litellm sends ``model`` to ``provider``'s Responses API."""
     return _responses_api_gap(model, provider) is None
@@ -782,6 +807,19 @@ def _replayable_blocks(
             "Not replaying a turn's thinking blocks: another endpoint signed them."
         )
         return []
+    # Claude signed the turn with its summary in place. It compacts only before it
+    # replies or after a server tool, and litellm puts every summary first.
+    if _compaction_blocks(message) and (
+        "provider_specific_fields" not in message_dict
+        or any(
+            message.additional_kwargs["provider_specific_fields"].get(name)
+            for name in _REPEATED_FIELD_IDS
+        )
+    ):
+        logger.debug(
+            "Not replaying a turn's thinking blocks: its summary is held back or moved."
+        )
+        return []
     blocks = _signed_thinking_blocks(stored)
     # litellm rebuilds a turn as its thinking, then its text, then its tool calls. A
     # reply stops at its one tool call, so blocks before it alone keep their order.
@@ -837,6 +875,90 @@ def _replayable_turns(
     if litellm_may_drop_thinking and not last_tool_call_replays:
         return {}
     return replayable
+
+
+def _compaction_blocks(message: BaseMessage) -> list[dict[str, Any]]:
+    """The summaries Claude wrote into this turn, if any."""
+    fields = message.additional_kwargs.get("provider_specific_fields")
+    blocks = fields.get("compaction_blocks") if isinstance(fields, Mapping) else None
+    if not isinstance(message, AIMessage) or not isinstance(blocks, list):
+        return []
+    return [block for block in blocks if isinstance(block, dict)]
+
+
+def _asks_for_compaction(params: Mapping[str, Any]) -> bool:
+    """Whether litellm sends the header Claude needs to take an unsigned block.
+
+    It does for a compaction edit, in Anthropic's form or in OpenAI's.
+    """
+    edits = params.get("context_management")
+    if isinstance(edits, Mapping):
+        edits = edits.get("edits")
+    return isinstance(edits, list) and any(
+        _get_field(edit, "type") in ("compact_20260112", "compaction") for edit in edits
+    )
+
+
+def _drops_compaction(params: Mapping[str, Any]) -> bool:
+    """Whether litellm calls Bedrock's Converse API, which has no compaction.
+
+    It does for Claude on Bedrock unless the model name says ``invoke/``.
+    """
+    name = (_aliased(params.get("model")) or "").lower()
+    provider = params.get("custom_llm_provider") or name.partition("/")[0]
+    on_bedrock = provider == "bedrock" or _BEDROCK_CLAUDE_ID.match(name) is not None
+    return on_bedrock and "invoke/" not in name
+
+
+def _attach_compaction_blocks(
+    messages: Sequence[BaseMessage],
+    message_dicts: list[dict[str, Any]],
+    endpoint_for: Callable[[bool], str | None],
+) -> None:
+    """Send the summaries Claude wrote back to it with the turns that hold them.
+
+    A signed block replaces the turns it sums up, so Claude takes it only as the first
+    thing in the conversation and then takes no other. An unsigned one follows the turns
+    it sums up. ``endpoint_for`` names the endpoint that takes a signed block, or an
+    unsigned one, if any does. A block held back costs nothing while those turns are
+    still there, so only one that opens the conversation warns.
+    """
+    if len(messages) != len(message_dicts):
+        return
+    turns = [
+        index
+        for index, message_dict in enumerate(message_dicts)
+        if message_dict.get("role") not in _SYSTEM_ROLES
+    ]
+    held = {index: _compaction_blocks(messages[index]) for index in turns}
+    if not any(held.values()):
+        return
+    opening = held[turns[0]]
+    signed = [block for block in opening if block.get("signature")]
+    sent: dict[int, list[dict[str, Any]]] = {}
+    if endpoint_for(bool(signed)) is None:
+        if any(block.get("content") for block in opening):
+            logger.warning(
+                "Not sending the compaction block this conversation opens with, so the "
+                "model does not see the summary of the turns before it. Claude takes "
+                "the block only on a request that can reach no other provider nor "
+                "Bedrock's Converse API and, unless the block is signed, that asks for "
+                "compaction in context_management."
+            )
+    elif signed:
+        sent = {turns[0]: signed}
+    else:
+        sent = {
+            index: [block for block in blocks if not block.get("signature")]
+            for index, blocks in held.items()
+        }
+    for index, blocks in sent.items():
+        if blocks:
+            fields = {"compaction_blocks": blocks}
+            message_dict = {**message_dicts[index], "provider_specific_fields": fields}
+            # litellm writes placeholder text into an empty string.
+            message_dict["content"] = message_dict.get("content") or None
+            message_dicts[index] = message_dict
 
 
 def _attach_thinking_blocks(
@@ -979,6 +1101,16 @@ def _stream_cost_metadata(chunk: Any) -> dict[str, Any]:
     """
     cost = _get_field(_get_field(chunk, "usage"), "cost")
     return {"response_cost": cost} if cost is not None else {}
+
+
+def _stream_logprobs(choice: Any) -> dict[str, Any]:
+    """Name one streamed choice's log probabilities, whose lists langchain joins.
+
+    Together streams a bare number for each token. langchain raises on two of them,
+    so they are left out.
+    """
+    logprobs = _plain_data(_get_field(choice, "logprobs"))
+    return {"logprobs": logprobs} if isinstance(logprobs, dict) else {}
 
 
 def _shifted(annotation: Any, offset: int) -> Any:
@@ -1187,7 +1319,7 @@ def _convert_dict_to_message(_dict: Mapping[str, Any]) -> BaseMessage:
             additional_kwargs["function_call"] = dict(_dict["function_call"])
 
         if _dict.get("tool_calls"):
-            additional_kwargs["tool_calls"] = _dict["tool_calls"]
+            additional_kwargs["tool_calls"] = _plain_data(_dict["tool_calls"])
 
             # Populate standard tool_calls attribute
             for tc in _dict["tool_calls"]:
@@ -1279,7 +1411,9 @@ def _convert_dict_to_message(_dict: Mapping[str, Any]) -> BaseMessage:
             provider_specific_fields = _dict.get("vertex_ai_grounding_metadata")
 
         if provider_specific_fields:
-            additional_kwargs["provider_specific_fields"] = provider_specific_fields
+            additional_kwargs["provider_specific_fields"] = _plain_data(
+                provider_specific_fields
+            )
 
         return AIMessage(
             content=content,
@@ -1374,13 +1508,111 @@ def _tool_call_chunk(raw: Any) -> ToolCallChunk:
     )
 
 
+def _plain_data(value: Any) -> Any:
+    """``value`` with the SDK objects in it dumped: langchain cannot load them again."""
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, Mapping):
+        return {key: _plain_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_data(item) for item in value]
+    return value
+
+
+# The provider fields that repeat every entry so far, and what names each entry.
+_REPEATED_FIELD_IDS = {
+    "web_search_calls": "id",
+    "web_search_results": "tool_use_id",
+    "tool_results": "tool_use_id",
+    "code_interpreter_results": "id",
+    "server_tool_calls": "id",
+}
+
+
+def _with_whole_compactions(
+    fields: Mapping[str, Any], seen: dict[tuple[str, Any], Any]
+) -> Mapping[str, Any]:
+    """One delta's provider fields, with each compaction block only once it is whole.
+
+    Claude starts a block empty and sends its summary after it. litellm repeats every
+    block so far with the start, and only newer releases do so with the summary too. A
+    block has no id to tell those repeats by, so this puts each together from its start
+    and its summary. It goes out with the first delta after them.
+    """
+    key = ("compaction_blocks", None)
+    block = seen.pop(key, None)
+    blocks = fields.get("compaction_blocks") or []
+    if not block and not blocks:
+        return fields
+    if block and (summary := fields.get("compaction_delta")):
+        blocks = []
+        if (text := summary.get("content")) is not None:
+            block = {**block, "content": (block.get("content") or "") + text}
+    elif blocks and "compaction_start" in fields:
+        blocks, block = [block] if block else [], blocks[-1]
+    elif block:
+        blocks, block = [block, *blocks], None
+    if block:
+        seen[key] = block
+    others = {name: value for name, value in fields.items() if name != key[0]}
+    return {**others, key[0]: blocks} if blocks else others
+
+
+def _with_new_entries(
+    fields: Any, seen: dict[tuple[str, Any], Any], last: bool = False
+) -> Any:
+    """One delta's provider fields, with only the finished entries not sent before.
+
+    litellm repeats every entry so far in each delta, web search calls as a list for
+    Gemini and by tool id for Claude, while langchain adds up what the chunks of a
+    stream carry. So each goes out once, when it is done, in the list an unstreamed
+    reply has. litellm names the container of a code run only as the reply ends, so a
+    run waits for that name, or for the ``last`` delta if the reply names none.
+
+    ``seen`` maps an entry's field and id to None once it went out, or to the entry
+    while it waits.
+    """
+    if fields and not isinstance(fields, Mapping):
+        return fields
+    fields = _with_whole_compactions(fields or {}, seen) or None
+    if last and (waiting := [run for run in seen.values() if run is not None]):
+        fields = {"code_interpreter_results": waiting, **(fields or {})}
+    if not fields or fields.keys().isdisjoint(_REPEATED_FIELD_IDS):
+        return fields
+    kept: dict[str, Any] = {}
+    for field, entries in fields.items():
+        if field not in _REPEATED_FIELD_IDS or not entries:
+            kept[field] = entries
+            continue
+        new = []
+        for entry in entries.values() if isinstance(entries, Mapping) else entries:
+            entry_id = entry.get(_REPEATED_FIELD_IDS[field])
+            running = entry.get("status") in ("in_progress", "searching")
+            if running or seen.get((field, entry_id), entry) is None:
+                continue
+            waits = False
+            if entry_id is not None:
+                unnamed = entry.get("container_id") is None
+                waits = field == "code_interpreter_results" and unnamed and not last
+                seen[field, entry_id] = entry if waits else None
+            if not waits:
+                new.append(entry)
+        if new:
+            kept[field] = new
+    return kept or None
+
+
 def _convert_delta_to_message_chunk(
     delta: Delta | dict[str, Any],
     default_class: type[BaseMessageChunk],
     thinking: _ThinkingBlockAssembler | None = None,
     reasoning: str | None = None,
+    seen_entries: dict[tuple[str, Any], Any] | None = None,
+    last: bool = False,
 ) -> BaseMessageChunk:
-    """``reasoning`` is the endpoint issuing this stream's reasoning items, if kept."""
+    """``reasoning`` is the endpoint issuing this stream's reasoning items, if kept.
+    ``seen_entries`` is what `_with_new_entries` keeps for this stream, and ``last``
+    says that the reply ends with this delta."""
     # Handle both Delta objects and dicts
     if isinstance(delta, dict):
         role = delta.get("role")
@@ -1426,12 +1658,17 @@ def _convert_delta_to_message_chunk(
     if annotations := _get_field(delta, "annotations"):
         additional_kwargs["annotations"] = list(annotations)
 
+    provider_specific_fields = _with_new_entries(
+        _plain_data(provider_specific_fields),
+        {} if seen_entries is None else seen_entries,
+        last,
+    )
     if provider_specific_fields is not None:
         additional_kwargs["provider_specific_fields"] = provider_specific_fields
 
     tool_call_chunks = []
     if raw_tool_calls:
-        additional_kwargs["tool_calls"] = raw_tool_calls
+        additional_kwargs["tool_calls"] = _plain_data(raw_tool_calls)
         tool_call_chunks = [_tool_call_chunk(rtc) for rtc in raw_tool_calls]
 
     if role == "user" or default_class == HumanMessageChunk:
@@ -1732,6 +1969,10 @@ class ChatLiteLLM(BaseChatModel):
     system prompt stored there from the instructions. A caller's own
     ``previous_response_id`` leaves the history as given.
 
+    It needs litellm below 1.112. Later releases refuse the id in completion calls,
+    so there every call raises ``ValueError``, the first included. Remove the option
+    and pass the full message history.
+
     Set it on the model: a per-call or ``model_kwargs`` value raises ``ValueError``,
     as do ``store=False`` and any fallback, since a fallback may answer from a store
     that never issued the id. On ``ChatLiteLLMRouter`` it checks the deployments
@@ -2007,6 +2248,13 @@ class ChatLiteLLM(BaseChatModel):
         use_responses_api = merged.pop("use_responses_api", None)
         if use_responses_api is None:
             use_responses_api = self.use_responses_api
+        if self.use_previous_response_id and _refuses_previous_response_id():
+            raise ValueError(
+                "use_previous_response_id=True, but this litellm refuses "
+                "previous_response_id in completion calls, so no call can continue a "
+                "stored reply. Remove use_previous_response_id and pass the full "
+                "message history, or install litellm<1.112."
+            )
         if use_responses_api or self.use_previous_response_id:
             merged["model"] = self._route_to_responses_api(merged)
 
@@ -2043,6 +2291,12 @@ class ChatLiteLLM(BaseChatModel):
                 legacy=legacy,
             ),
         )
+
+    def _compacting_endpoint(self, params: dict[str, Any], signed: bool) -> str | None:
+        """The one endpoint this request reaches, when it takes a compaction block."""
+        if _drops_compaction(params) or not (signed or _asks_for_compaction(params)):
+            return None
+        return ChatLiteLLM._thinking_endpoint(self, params)
 
     def _reasoning_endpoint(self, params: dict[str, Any]) -> str | None:
         """The one endpoint and key this request reaches, when it replays reasoning
@@ -2091,6 +2345,11 @@ class ChatLiteLLM(BaseChatModel):
     ) -> tuple[str, str] | None:
         """Replay what this request may carry back; say how to store its reply's."""
         endpoint = self._thinking_endpoint(params)
+        _attach_compaction_blocks(
+            messages,
+            message_dicts,
+            functools.partial(self._compacting_endpoint, params),
+        )
         sent_with = params if endpoint is None else self._replay_params(params)
         legacy = (
             None if endpoint is None else self._thinking_endpoint(params, legacy=True)
@@ -2268,14 +2527,17 @@ class ChatLiteLLM(BaseChatModel):
                 message=message,
                 generation_info={
                     "finish_reason": res.get("finish_reason"),
-                    "logprobs": res.get("logprobs"),
+                    "logprobs": _plain_data(res.get("logprobs")),
                 },
             )
             generations.append(gen)
         set_model_value = self.model
         if self.model_name is not None:
             set_model_value = self.model_name
-        llm_output = {"token_usage": token_usage, "model": set_model_value}
+        llm_output = {
+            "token_usage": _plain_data(token_usage),
+            "model": set_model_value,
+        }
         # Check standard field first, then fallback to Vertex specific field
         provider_specific_fields = response.get("provider_specific_fields")
         if not provider_specific_fields:
@@ -2352,6 +2614,7 @@ class ChatLiteLLM(BaseChatModel):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
+        seen_entries: dict[tuple[str, Any], Any] = {}
         default_chunk_class = AIMessageChunk
         first_chunk_yielded = False
         cost_named = False
@@ -2395,10 +2658,16 @@ class ChatLiteLLM(BaseChatModel):
 
             delta = chunk["choices"][0]["delta"]
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):
@@ -2416,6 +2685,9 @@ class ChatLiteLLM(BaseChatModel):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):
@@ -2459,6 +2731,7 @@ class ChatLiteLLM(BaseChatModel):
         )
         binding = self._bind_thinking(messages, message_dicts, params)
         thinking = _ThinkingBlockAssembler(*binding) if binding else None
+        seen_entries: dict[tuple[str, Any], Any] = {}
         default_chunk_class = AIMessageChunk
         first_chunk_yielded = False
         cost_named = False
@@ -2501,10 +2774,16 @@ class ChatLiteLLM(BaseChatModel):
 
             delta = chunk["choices"][0]["delta"]
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
-                delta, default_chunk_class, thinking, reasoning
+                delta,
+                default_chunk_class,
+                thinking,
+                reasoning,
+                seen_entries,
+                last=finish_reason is not None,
             )
 
             if usage_metadata and isinstance(chunk, AIMessageChunk):
@@ -2522,6 +2801,9 @@ class ChatLiteLLM(BaseChatModel):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):

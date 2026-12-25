@@ -12,7 +12,7 @@ import httpx
 import litellm
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
-from litellm.types.utils import CredentialItem
+from litellm.types.utils import ChoiceLogprobs, CredentialItem
 from litellm.utils import Usage
 
 from langchain_litellm._version import __version__
@@ -28,6 +28,7 @@ from tests.utils import (
     keep_litellm_effort_rule,
     make_router,
     message_item,
+    needs_chaining,
     responses_api_events,
     responses_api_reply,
     serve_http,
@@ -243,6 +244,61 @@ def test_router_create_chat_result_sets_usage_metadata() -> None:
     assert msg.usage_metadata["total_tokens"] == 20
 
 
+@pytest.mark.parametrize("method", ["invoke", "ainvoke"])
+@pytest.mark.parametrize("case", ["model", "dict", "absent", "none"])
+@pytest.mark.asyncio
+async def test_router_non_streaming_logprobs(method: str, case: str) -> None:
+    """Expose plain logprobs or None alongside the usual response metadata."""
+    llm = ChatLiteLLMRouter(router=make_router())
+    data = {
+        "content": [
+            {
+                "token": "hello",
+                "logprob": -0.05,
+                "bytes": [104, 101, 108, 108, 111],
+                "top_logprobs": [{"token": "hi", "logprob": -3.1, "bytes": [104, 105]}],
+            }
+        ]
+    }
+    choice: dict[str, Any] = {
+        "message": {"role": "assistant", "content": "hello"},
+        "finish_reason": "stop",
+    }
+    if case == "model":
+        choice["logprobs"] = ChoiceLogprobs.model_validate(data)
+    elif case != "absent":
+        choice["logprobs"] = data if case == "dict" else None
+    mock_response = {
+        "choices": [choice],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+    }
+
+    if method == "invoke":
+        with patch.object(llm.router, "completion", return_value=mock_response):
+            message = llm.invoke("hi", logprobs=True)
+    else:
+        with patch.object(llm.router, "acompletion", return_value=mock_response):
+            message = await llm.ainvoke("hi", logprobs=True)
+
+    assert isinstance(message, AIMessage)
+    assert message.content == "hello"
+    assert message.usage_metadata is not None
+    assert message.usage_metadata["total_tokens"] == 6
+    assert message.response_metadata["finish_reason"] == "stop"
+    assert message.response_metadata["model_provider"] == "litellm"
+    logprobs = message.response_metadata["logprobs"]
+    if case in ("absent", "none"):
+        assert logprobs is None
+    else:
+        assert isinstance(logprobs, dict)
+        assert isinstance(logprobs["content"], list)
+        token = logprobs["content"][0]
+        assert isinstance(token, dict)
+        assert isinstance(token["top_logprobs"], list)
+        assert isinstance(token["top_logprobs"][0], dict)
+        assert logprobs["content"] == data["content"]
+
+
 def _router_serving(model: str) -> litellm.Router:
     return litellm.Router(
         model_list=[
@@ -283,6 +339,7 @@ async def test_router_split_reply_keeps_its_tool_calls(
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_router_use_previous_response_id_trims_history(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -317,6 +374,7 @@ async def test_router_use_previous_response_id_trims_history(
 
 @pytest.mark.parametrize("method", ["stream", "astream"])
 @pytest.mark.asyncio
+@needs_chaining
 async def test_router_use_previous_response_id_streams_and_chains(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -384,6 +442,7 @@ def _store_test_router(*deployments: dict[str, Any], **options: Any) -> litellm.
         "different_reasoning_effort",
     ],
 )
+@needs_chaining
 def test_router_chains_deployments_sharing_a_response_store(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -455,6 +514,7 @@ def test_router_chains_deployments_sharing_a_response_store(
         ("two_azure_resources", "different API base URLs"),
     ],
 )
+@needs_chaining
 def test_router_refuses_deployments_with_different_response_stores(
     monkeypatch: pytest.MonkeyPatch, kind: str, expected_difference: str
 ) -> None:
@@ -546,6 +606,7 @@ def _named_credential_router(
     )
 
 
+@needs_chaining
 def test_router_refuses_named_credentials_with_different_stores(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -571,6 +632,7 @@ def test_router_refuses_named_credentials_with_different_stores(
     assert requests == []
 
 
+@needs_chaining
 def test_router_chains_deployments_sharing_a_named_credential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -590,6 +652,7 @@ def test_router_chains_deployments_sharing_a_named_credential(
     assert json.loads(requests[0].content)["previous_response_id"] == "resp_previous"
 
 
+@needs_chaining
 def test_router_chaining_names_each_deployment_outside_a_responses_api(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -615,6 +678,7 @@ def test_router_chaining_names_each_deployment_outside_a_responses_api(
     assert requests == []
 
 
+@needs_chaining
 def test_router_chaining_refuses_fallbacks_with_a_fix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -641,6 +705,7 @@ def test_router_chaining_refuses_fallbacks_with_a_fix(
 
 
 @pytest.mark.parametrize("source", ["deployment", "router_defaults"])
+@needs_chaining
 def test_router_rejects_store_false(
     monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
@@ -669,6 +734,7 @@ def test_router_rejects_store_false(
 
 
 @pytest.mark.parametrize("source", ["global", "environment"])
+@needs_chaining
 def test_router_refuses_litellm_proxy_for_chaining(
     monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
@@ -1454,9 +1520,9 @@ async def test_router_grounding_reaches_response_metadata_streamed_or_not(
     message = await whole_reply(llm, method)
 
     assert message.response_metadata["provider_specific_fields"] == [_GROUNDING]
-    assert message.additional_kwargs.get("provider_specific_fields", {}).keys() <= {
-        "web_search_calls"
-    }
+    # Newer litellm reports the searches here, but never the grounding itself.
+    fields = message.additional_kwargs.get("provider_specific_fields", {})
+    assert fields.keys() <= {"web_search_calls"}
 
 
 def _router_chunks_with_cost() -> list[dict[str, Any]]:
@@ -1846,6 +1912,7 @@ def _completion_filling_router_metadata() -> Callable[..., Any]:
 
 
 _DELIVERED_KEYS = {
+    "logprobs",
     "model_name",
     "model_provider",
     "finish_reason",
@@ -2128,7 +2195,7 @@ def test_router_is_claude_model_reads_the_deployment() -> None:
 
 
 def test_router_combine_llm_outputs_accepts_a_plain_dict_usage() -> None:
-    """`_create_chat_result` passes `response["usage"]` through unchanged."""
+    """`_create_chat_result` stores the usage as a plain dict."""
     llm = ChatLiteLLMRouter(router=make_router())
     combined = llm._combine_llm_outputs(
         [{"token_usage": {"total_tokens": 3}, "model": "gpt-4"}]
