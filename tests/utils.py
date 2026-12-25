@@ -392,6 +392,17 @@ def claude_code_reply(*commands: str, container: str | None) -> dict[str, Any]:
     return _claude_reply(content, container)
 
 
+def claude_compacted_reply(
+    *blocks: dict[str, Any], paused: bool = False
+) -> dict[str, Any]:
+    """A Claude reply that compacted the conversation before its text, or in its place
+    if ``paused``."""
+    reply = _claude_reply([*blocks], container=None)
+    if paused:
+        reply |= {"content": [*blocks], "stop_reason": "compaction"}
+    return reply
+
+
 def _claude_reply(
     content: list[dict[str, Any]], container: str | None
 ) -> dict[str, Any]:
@@ -427,6 +438,9 @@ def claude_events(reply: dict[str, Any]) -> list[dict[str, Any]]:
         elif block["type"] == "text":
             opened = {"type": "text", "text": ""}
             delta = {"type": "text_delta", "text": block["text"]}
+        elif block["type"] == "compaction" and "signature" not in block:
+            opened = {**block, "content": None}
+            delta = {"type": "compaction_delta", "content": block["content"]}
         events.append(
             {"type": "content_block_start", "index": index, "content_block": opened}
         )

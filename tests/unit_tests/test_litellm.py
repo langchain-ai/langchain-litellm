@@ -59,6 +59,7 @@ from tests.utils import (
     chat_completion_events,
     chat_completion_reply,
     claude_code_reply,
+    claude_compacted_reply,
     claude_events,
     claude_search_reply,
     function_call_item,
@@ -4128,6 +4129,78 @@ def test_a_streamed_code_run_shows_its_output_before_the_reply_ends(
         "tool_results",
         "text",
         "code_interpreter_results",
+    ]
+
+
+def _compaction(summary: str | None, **signed: str) -> dict[str, Any]:
+    return {"type": "compaction", "content": summary, **signed}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(
+            claude_compacted_reply(_compaction("one"), _compaction("two")), id="two"
+        ),
+        pytest.param(
+            claude_compacted_reply(_compaction("one"), paused=True), id="paused"
+        ),
+        pytest.param(claude_compacted_reply(_compaction(None)), id="failed"),
+        pytest.param(
+            claude_compacted_reply(_compaction("one", signature="s"), paused=True),
+            id="on demand",
+        ),
+    ],
+)
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "stream", "astream"])
+@pytest.mark.parametrize("kind", ["model", "router"])
+async def test_claude_compactions_are_reported_whole_streamed_or_not(
+    monkeypatch: pytest.MonkeyPatch, kind: str, method: str, reply: dict[str, Any]
+) -> None:
+    """Claude streams a block empty and its summary after it, unless it is signed."""
+    serve_http(monkeypatch, reply, claude_events(reply))
+
+    message = await whole_reply(_serving(kind, "anthropic/claude-sonnet-4-5"), method)
+
+    fields = message.additional_kwargs["provider_specific_fields"]
+    assert fields["compaction_blocks"] == [
+        block for block in reply["content"] if block["type"] == "compaction"
+    ]
+
+
+@pytest.mark.parametrize("repeats", [False, True])
+def test_a_streamed_compaction_goes_out_once_it_is_whole(repeats: bool) -> None:
+    """Newer litellm releases repeat the block with each piece of its summary."""
+    deltas: list[dict[str, Any]] = [
+        {
+            "compaction_blocks": [_compaction(None)],
+            "compaction_start": _compaction(None),
+        },
+        {"compaction_delta": {"type": "compaction_delta", "content": "sum"}},
+        {"compaction_delta": {"type": "compaction_delta", "content": "mary"}},
+        {},
+        {},
+    ]
+    if repeats:
+        deltas[1]["compaction_blocks"] = [_compaction("sum")]
+        deltas[2]["compaction_blocks"] = [_compaction("summary")]
+    seen_entries: dict[tuple[str, Any], Any] = {}
+
+    sent = [
+        _convert_delta_to_message_chunk(
+            {"content": "", "provider_specific_fields": fields or None},
+            AIMessageChunk,
+            seen_entries=seen_entries,
+        ).additional_kwargs.get("provider_specific_fields")
+        for fields in deltas
+    ]
+
+    assert sent == [
+        {"compaction_start": deltas[0]["compaction_start"]},
+        {"compaction_delta": deltas[1]["compaction_delta"]},
+        {"compaction_delta": deltas[2]["compaction_delta"]},
+        {"compaction_blocks": [_compaction("summary")]},
+        None,
     ]
 
 
