@@ -1103,6 +1103,16 @@ def _stream_cost_metadata(chunk: Any) -> dict[str, Any]:
     return {"response_cost": cost} if cost is not None else {}
 
 
+def _stream_logprobs(choice: Any) -> dict[str, Any]:
+    """Name one streamed choice's log probabilities, whose lists langchain joins.
+
+    Together streams a bare number for each token. langchain raises on two of them,
+    so they are left out.
+    """
+    logprobs = _plain_data(_get_field(choice, "logprobs"))
+    return {"logprobs": logprobs} if isinstance(logprobs, dict) else {}
+
+
 def _shifted(annotation: Any, offset: int) -> Any:
     """``annotation`` with its span moved ``offset`` characters later.
 
@@ -2648,6 +2658,7 @@ class ChatLiteLLM(BaseChatModel):
 
             delta = chunk["choices"][0]["delta"]
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
@@ -2674,6 +2685,9 @@ class ChatLiteLLM(BaseChatModel):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):
@@ -2760,6 +2774,7 @@ class ChatLiteLLM(BaseChatModel):
 
             delta = chunk["choices"][0]["delta"]
             finish_reason = chunk["choices"][0].get("finish_reason")
+            logprobs = _stream_logprobs(chunk["choices"][0])
             root_metadata = _extract_root_provider_specific_fields(chunk)
 
             chunk = _convert_delta_to_message_chunk(
@@ -2786,6 +2801,9 @@ class ChatLiteLLM(BaseChatModel):
                 chunk.response_metadata["finish_reason"] = finish_reason
                 if reply_id:
                     chunk.response_metadata["id"] = reply_id
+
+            if logprobs and isinstance(chunk, AIMessageChunk):
+                chunk.response_metadata.update(logprobs)
 
             # Response-level, so here as on invoke, where llm_output lands them.
             if root_metadata and isinstance(chunk, AIMessageChunk):
