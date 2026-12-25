@@ -101,6 +101,11 @@ typing = [
     "mypy-protobuf>=3.0.0,<6.0.0",
     "cffi>=2.0.0,<3.0.0",
 ]
+# The tools that build the PyPI release. The Release workflow builds with the
+# exact copies uv.lock pins for this group, checked by hash.
+build = [
+    "hatchling>=1.33.0,<2.0.0",
+]
 
 [tool.uv]
 # uv 0.12.21 and older rewrite the lock back to revision 3; 0.12.22 to 0.13.6 match it.

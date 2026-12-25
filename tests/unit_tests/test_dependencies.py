@@ -4,6 +4,7 @@
 import ast
 import re
 import sys
+import tomllib
 from importlib.metadata import packages_distributions
 from pathlib import Path
 
@@ -20,16 +21,18 @@ def _canonical(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _distribution_name(spec: str) -> str:
+    """The distribution name a requirement string starts with."""
+    match = re.match(r"[A-Za-z0-9._-]+", spec)
+    if match is None:
+        raise ValueError(f"cannot read a distribution name from {spec!r}")
+    return match.group(0)
+
+
 def _runtime_dependency_names() -> list[str]:
     """Distribution names from [project].dependencies, without their specifiers."""
     pyproject = toml.load(REPO_ROOT / "pyproject.toml")
-    names = []
-    for spec in pyproject["project"]["dependencies"]:
-        match = re.match(r"[A-Za-z0-9._-]+", spec)
-        if match is None:
-            raise ValueError(f"cannot read a distribution name from {spec!r}")
-        names.append(match.group(0))
-    return names
+    return [_distribution_name(spec) for spec in pyproject["project"]["dependencies"]]
 
 
 def _modules_by_distribution() -> dict[str, set[str]]:
@@ -125,3 +128,46 @@ def test_ruff_required_version_matches_the_lint_group() -> None:
         if re.match(r"ruff\b", spec)
     ]
     assert grouped == [required]
+
+
+def test_build_group_names_every_build_requirement() -> None:
+    """The Release workflow builds with the hashes uv.lock holds for the build group.
+
+    A build requirement missing from that group has no hash there, so the build
+    stops, and by then the release is already tagged.
+    """
+    pyproject = toml.load(REPO_ROOT / "pyproject.toml")
+    required = {
+        _canonical(_distribution_name(spec))
+        for spec in pyproject["build-system"]["requires"]
+    }
+    grouped = {
+        _canonical(_distribution_name(spec))
+        for spec in pyproject["dependency-groups"]["build"]
+    }
+    missing = sorted(required - grouped)
+    assert not missing, (
+        f"in [build-system].requires but not in the build dependency group: "
+        f"{missing}. Add each one to [dependency-groups].build and run `uv lock`."
+    )
+
+
+def test_every_locked_package_ships_a_wheel() -> None:
+    """The Release workflow refreshes uv.lock with ``uv lock --no-build``.
+
+    That command cannot keep a locked version that ships no wheel. It locks
+    another version or fails, and the job stops after the merge to ``main``.
+    """
+    with (REPO_ROOT / "uv.lock").open("rb") as lock_file:
+        lock = tomllib.load(lock_file)
+    without_wheel = sorted(
+        f"{package['name']}=={package['version']}"
+        for package in lock["package"]
+        if "registry" in package["source"] and not package.get("wheels")
+    )
+    assert not without_wheel, (
+        f"locked in uv.lock with no wheel: {without_wheel}. The Release workflow "
+        f"runs `uv lock --no-build`, which replaces such a version or fails. Lock "
+        f"a version that ships a wheel, for example with "
+        f"`uv lock --upgrade-package <name>`."
+    )
