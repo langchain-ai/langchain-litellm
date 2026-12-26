@@ -2866,6 +2866,8 @@ class ChatLiteLLM(BaseChatModel):
         | Literal["auto", "none", "required", "any"]
         | bool
         | None = None,
+        *,
+        strict: bool | None = None,
         **kwargs: Any,
     ) -> Runnable[LanguageModelInput, AIMessage]:
         """Bind tool-like objects to this chat model.
@@ -2909,11 +2911,18 @@ class ChatLiteLLM(BaseChatModel):
                 including the calls its own group serves. The client cannot see a
                 LiteLLM proxy's deployments, so pass ``"auto"`` to a proxied Claude
                 model with manual thinking.
+            strict: Whether the provider must make tool calls match each tool's
+                schema. Sent as ``strict`` on every tool this method converts, and
+                left out when ``None``. A tool already in OpenAI format is sent as is,
+                so set ``strict`` in its own dictionary. Whether the schema is enforced
+                depends on the provider and on litellm passing ``strict`` to it.
             **kwargs: Any additional parameters to pass to the
                 :class:`~langchain_core.runnables.Runnable` constructor.
         """
 
-        formatted_tools = [convert_to_openai_tool(tool) for tool in tools]
+        formatted_tools = [
+            convert_to_openai_tool(tool, strict=strict) for tool in tools
+        ]
         formatted_tools, tool_choice = _force_named_built_in_tools(
             tool_choice, formatted_tools
         )
@@ -3007,7 +3016,7 @@ class ChatLiteLLM(BaseChatModel):
             # Determine appropriate tool_choice based on model
             # Use "required" for most models, which is more widely supported than "any"
             tool_choice_value = "required"
-            bind_kwargs = {"tool_choice": tool_choice_value}
+            bind_kwargs: dict[str, Any] = {"tool_choice": tool_choice_value}
 
             warning_message: str | None = None
             if self._model_refuses_forced_tools({}):
@@ -3038,6 +3047,9 @@ class ChatLiteLLM(BaseChatModel):
 
                 pre_parser = _raise_if_no_tool_calls
 
+            if strict is not None:
+                bind_kwargs["strict"] = strict
+
             # pydantic
             if isinstance(schema, type) and is_basemodel_subclass(schema):
                 parser = PydanticToolsParser(
@@ -3046,7 +3058,7 @@ class ChatLiteLLM(BaseChatModel):
                 llm = self.bind_tools([schema], **bind_kwargs)
             # dict or typeddict
             elif is_typeddict(schema) or isinstance(schema, dict):
-                tool_def = convert_to_openai_tool(schema)  # type: ignore[arg-type]
+                tool_def = convert_to_openai_tool(schema, strict=strict)  # type: ignore[arg-type]
                 function_name = tool_def["function"]["name"]
                 parser = JsonOutputKeyToolsParser(
                     key_name=function_name, first_tool_only=True
