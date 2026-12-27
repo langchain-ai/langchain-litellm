@@ -12,7 +12,7 @@ Before writing a commit message, PR title, PR description or branch name, or add
 - `langchain_litellm/document_loaders/litellm_ocr.py`: `LiteLLMOCRLoader`.
 - `tests/unit_tests/`: offline; pytest-socket blocks the network.
 - `tests/integration_tests/`: real provider calls.
-- `scripts/`: the import check, the dependency-floor pins and the release-notes check that CI runs.
+- `scripts/`: the import check, the dependency-floor pins, the release-notes check and the built-files check that CI runs.
 
 ## Commands
 
