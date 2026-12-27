@@ -36,6 +36,7 @@ Every editor below reads `.editorconfig`, and each committed config runs the ruf
 
 - Branch name: `<type>/<kebab-slug>`, for example `fix/router-retries`.
 - Title: [Conventional Commits](https://www.conventionalcommits.org/), checked on every PR. Allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore and revert. The scope is optional, and `!` marks a breaking change, as in `feat!: ...`.
+- Only feat, fix, perf, revert and breaking changes cut a release and appear in its notes. The other types ship with the next one. release-please writes `CHANGELOG.md` and the version numbers, so do not edit them.
 - Merges are squash-only, so the PR title and body become the commit on `main`. Keep the body accurate.
 - Every review thread, Copilot's included, must be resolved before the PR can merge.
 
@@ -48,10 +49,6 @@ Every editor below reads `.editorconfig`, and each committed config runs the ruf
 - A pre-commit hook requires the comment on every pinned action to name its full release, such as `# v6.1.1`. Dependabot then updates the comment with the SHA.
 - `zizmor-online.yml` runs zizmor with a token every week, and on a PR that changes a workflow or the pre-commit config. That adds the audits CI's offline run skips: a pinned action with a published advisory, a SHA that is not the action's own commit, and a comment that does not match its pin.
 - Dependabot opens weekly grouped `build(deps)` PRs for uv, GitHub Actions, the pre-commit hooks and the devcontainer images, a week after each release. The uv PR also bumps the pytest plugins that only `uv.lock` names; no other lock-only package moves without a security update or a relock. Security updates skip that wait and come in their own PR.
-
-## Releases
-
-release-please keeps a release PR open and updates it on every push to `main`. Only feat, fix, perf, revert and breaking changes cut a release. Below 1.0, feat and breaking changes bump the minor version and the rest bump the patch. Merging the release PR tags the release. The Release workflow then publishes to PyPI through trusted publishing once a maintainer approves the `pypi` environment.
 
 ## Claude Code
 
