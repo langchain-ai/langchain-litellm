@@ -40,16 +40,6 @@ Every editor below reads `.editorconfig`, and each committed config runs the ruf
 - Merges are squash-only, so the PR title and body become the commit on `main`. Keep the body accurate.
 - Every review thread, Copilot's included, must be resolved before the PR can merge.
 
-## Automation
-
-- `label-pr.yml` sets the PR's type label from its title, adds `breaking` for `!`, and removes type labels it did not set.
-- Copilot reviews every push.
-- CodeQL blocks a merge on a security alert of high severity or above, or an error-level alert.
-- CI checks the lockfile, runs the pre-commit hooks, lint and type checks, spell check, and unit tests on every supported Python version, once against `uv.lock` and once against the lowest versions `pyproject.toml` allows. A PR that changes `pyproject.toml` also runs the unit tests against the newest litellm release.
-- A pre-commit hook requires the comment on every pinned action to name its full release, such as `# v6.1.1`. Dependabot then updates the comment with the SHA.
-- `zizmor-online.yml` runs zizmor with a token every week, and on a PR that changes a workflow or the pre-commit config. That adds the audits CI's offline run skips: a pinned action with a published advisory, a SHA that is not the action's own commit, and a comment that does not match its pin.
-- Dependabot opens weekly grouped `build(deps)` PRs for uv, GitHub Actions, the pre-commit hooks and the devcontainer images, a week after each release. The uv PR also bumps the pytest plugins that only `uv.lock` names; no other lock-only package moves without a security update or a relock. Security updates skip that wait and come in their own PR.
-
 ## Claude Code
 
 `.claude/settings.json` is shared by everyone. It allows the make targets and read-only `gh` commands, asks before merging a PR, and denies pushes to `main`, force pushes, publishing and reading `.env`. Personal rules go in `.claude/settings.local.json`, which is gitignored.
