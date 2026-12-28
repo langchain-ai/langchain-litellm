@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.13.0](https://github.com/langchain-ai/langchain-litellm/compare/langchain-litellm==0.12.0...langchain-litellm==0.13.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **chat_models:** In replies, `response_metadata["token_usage"]`, `response_metadata["logprobs"]` and the entries of `additional_kwargs["tool_calls"]` are now dicts. Read `token_usage["prompt_tokens"]` in place of `token_usage.prompt_tokens`. Clear a persistent cache once after upgrading, because replies saved by earlier releases still cannot be loaded.
+* **chat_models:** In unstreamed replies, the entries of `web_search_calls` and `code_interpreter_results` under `additional_kwargs["provider_specific_fields"]` are now dicts, as streamed ones already were. Read `call["action"]` in place of `call.action`. In streamed Claude replies, `web_search_calls` is now a list, where it was a dict keyed by tool id.
+
+### Bug Fixes
+
+* **chat_models:** hold plain dicts in replies so saved ones load again ([#486](https://github.com/langchain-ai/langchain-litellm/issues/486)) ([afb590b](https://github.com/langchain-ai/langchain-litellm/commit/afb590bc44ef6ac244520073c77e9ee8937f9258))
+* **chat_models:** keep text and tool calls apart in v1 streams ([#500](https://github.com/langchain-ai/langchain-litellm/issues/500)) ([1d70821](https://github.com/langchain-ai/langchain-litellm/commit/1d70821cee879368e9f479f94ffb23b53ed1c59e))
+* **chat_models:** leave LangChain's own fields out of sent text parts ([#501](https://github.com/langchain-ai/langchain-litellm/issues/501)) ([cd02c8d](https://github.com/langchain-ai/langchain-litellm/commit/cd02c8dd5ad8878d9589631462c0501dc9154cdf))
+* **chat_models:** preserve answered invalid tool calls ([#495](https://github.com/langchain-ai/langchain-litellm/issues/495)) ([e6e2207](https://github.com/langchain-ai/langchain-litellm/commit/e6e220749c8540c257eb0c64d6800b3639a1837d)), refs [#392](https://github.com/langchain-ai/langchain-litellm/issues/392)
+* **chat_models:** raise where litellm refuses previous_response_id ([#483](https://github.com/langchain-ai/langchain-litellm/issues/483)) ([cb4d669](https://github.com/langchain-ai/langchain-litellm/commit/cb4d66933b7f4146bbd5fc603b61b7c2ad4d69b1))
+* **chat_models:** report each compaction block whole in streams ([#491](https://github.com/langchain-ai/langchain-litellm/issues/491)) ([d06b845](https://github.com/langchain-ai/langchain-litellm/commit/d06b84540f98f0afebb4f0f6e711a90ca4fd0df0))
+* **chat_models:** report each server tool call and result once in streams ([#488](https://github.com/langchain-ai/langchain-litellm/issues/488)) ([9112498](https://github.com/langchain-ai/langchain-litellm/commit/91124982e5fd4c03028fd3c01319518f245aa829))
+* **chat_models:** report each web search once, as plain data ([#484](https://github.com/langchain-ai/langchain-litellm/issues/484)) ([6dbbe61](https://github.com/langchain-ai/langchain-litellm/commit/6dbbe61bf3d6dffbcb5a3234a9982b6d91eb3c39))
+* **chat_models:** report logprobs in streamed replies ([#494](https://github.com/langchain-ai/langchain-litellm/issues/494)) ([132454f](https://github.com/langchain-ai/langchain-litellm/commit/132454fe9daa3aba2cb5bb5ae92ad4c87cbda40d))
+* **chat_models:** send compaction blocks back to Claude ([#492](https://github.com/langchain-ai/langchain-litellm/issues/492)) ([ef5bcb0](https://github.com/langchain-ai/langchain-litellm/commit/ef5bcb016967dbc77459ba476778fcb3470224cb))
+* **router:** preserve logprobs in response metadata ([#490](https://github.com/langchain-ai/langchain-litellm/issues/490)) ([e1d2ff0](https://github.com/langchain-ai/langchain-litellm/commit/e1d2ff02b13783c512b8f97863f1b05c45dfca12)), refs [#472](https://github.com/langchain-ai/langchain-litellm/issues/472)
+
 ## [0.12.0](https://github.com/langchain-ai/langchain-litellm/compare/langchain-litellm==0.11.2...langchain-litellm==0.12.0) (2026-11-29)
 
 
