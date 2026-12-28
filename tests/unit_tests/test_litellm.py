@@ -196,10 +196,11 @@ def test_malformed_tool_call_arguments_are_reported_as_invalid() -> None:
 
 
 def test_unparsable_tool_calls_are_not_echoed_back() -> None:
-    """A call that never parsed was never dispatched, so nothing can answer it.
+    """An invalid call is omitted unless a ToolMessage answers it.
 
-    Sending the raw arguments back makes the provider fail the same parse, which
-    breaks the recovery turn that reporting the call as invalid exists to enable.
+    This direct conversion sees no ToolMessage, so the malformed arguments are
+    not sent back for the provider to reject. Agents can answer invalid calls;
+    that case is covered through _create_message_dicts.
     """
     message = _convert_dict_to_message(
         {
@@ -340,6 +341,57 @@ def test_unanswered_invalid_tool_call_is_not_echoed_back() -> None:
     message_dicts, _ = llm._create_message_dicts(messages, None)
 
     assert "tool_calls" not in message_dicts[1]
+
+    stale = _convert_dict_to_message(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "broken", "arguments": "{oops"},
+                }
+            ],
+        }
+    )
+    retry = _convert_dict_to_message(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "broken", "arguments": "{oops"},
+                }
+            ],
+        }
+    )
+
+    message_dicts, _ = llm._create_message_dicts(
+        [
+            HumanMessage(content="go"),
+            stale,
+            HumanMessage(content="try again"),
+            retry,
+            ToolMessage(
+                content="Malformed arguments",
+                tool_call_id="call_1",
+                status="error",
+            ),
+        ],
+        None,
+    )
+
+    assert "tool_calls" not in message_dicts[1]
+    assert message_dicts[3]["tool_calls"] == [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "broken", "arguments": "{}"},
+        }
+    ]
 
 
 def test_answered_invalid_tool_call_in_mixed_turn() -> None:

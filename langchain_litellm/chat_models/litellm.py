@@ -1741,7 +1741,10 @@ def _convert_message_to_dict(
         ):
             message_dict["tool_calls"] = message.additional_kwargs["tool_calls"]
 
-        # Include only answered invalid tool calls with valid JSON arguments.
+        # An answered invalid call must go back with its ToolMessage, or the
+        # response is orphaned and the provider rejects the request. Send {}
+        # rather than the malformed arguments, which litellm rejects for
+        # Anthropic and Gemini; the error ToolMessage already reports the failure.
         if answered_tool_call_ids:
             for tc in message.invalid_tool_calls:
                 if tc["id"] in answered_tool_call_ids:
@@ -2455,12 +2458,22 @@ class ChatLiteLLM(BaseChatModel):
             if "stop" in params:
                 raise ValueError("`stop` found in both the input and default params.")
             params["stop"] = stop
-        answered_tool_call_ids = {
-            m.tool_call_id for m in messages if isinstance(m, ToolMessage)
-        }
+        answered_tool_call_ids: dict[int, set[str]] = {}
+        current_tool_call_ids: set[str] = set()
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if isinstance(message, ToolMessage):
+                current_tool_call_ids.add(message.tool_call_id)
+            elif isinstance(message, AIMessage):
+                answered_tool_call_ids[index] = current_tool_call_ids
+                current_tool_call_ids = set()
+
         message_dicts = [
-            _convert_message_to_dict(m, answered_tool_call_ids=answered_tool_call_ids)
-            for m in messages
+            _convert_message_to_dict(
+                message,
+                answered_tool_call_ids=answered_tool_call_ids.get(index),
+            )
+            for index, message in enumerate(messages)
         ]
         return message_dicts, params
 
