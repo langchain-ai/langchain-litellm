@@ -1778,7 +1778,11 @@ def _collapse_text_only_content(content: list[Any]) -> str | list[Any]:
     ]
 
 
-def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
+def _convert_message_to_dict(
+    message: BaseMessage,
+    *,
+    answered_tool_call_ids: set[str] | None = None,
+) -> dict[str, Any]:
     # Capture the original content from the message
     content = message.content
 
@@ -1862,12 +1866,29 @@ def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
                 _lc_tool_call_to_openai_tool_call(tc, custom=tc["name"] in custom_tools)
                 for tc in message.tool_calls
             ]
-        # A call that failed to parse was never dispatched, so it must not go back:
-        # the provider fails the same parse on the same raw arguments.
+        # Avoid sending raw malformed tool call arguments back to the provider.
         elif (
             "tool_calls" in message.additional_kwargs and not message.invalid_tool_calls
         ):
             message_dict["tool_calls"] = message.additional_kwargs["tool_calls"]
+
+        # An answered invalid call must go back with its ToolMessage, or the
+        # response is orphaned and the provider rejects the request. Send {}
+        # rather than the malformed arguments, which litellm rejects for
+        # Anthropic and Gemini; the error ToolMessage already reports the failure.
+        if answered_tool_call_ids:
+            for tc in message.invalid_tool_calls:
+                if tc["id"] in answered_tool_call_ids:
+                    message_dict.setdefault("tool_calls", []).append(
+                        {
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["name"],
+                                "arguments": "{}",
+                            },
+                        }
+                    )
         # Read by OpenAI-compatible reasoning providers and Gemini. litellm never
         # builds an Anthropic or Bedrock thinking block from it: see thinking_blocks.
         if "reasoning_content" in message.additional_kwargs:
@@ -2612,7 +2633,23 @@ class ChatLiteLLM(BaseChatModel):
             if "stop" in params:
                 raise ValueError("`stop` found in both the input and default params.")
             params["stop"] = stop
-        message_dicts = [_convert_message_to_dict(m) for m in messages]
+        answered_tool_call_ids: dict[int, set[str]] = {}
+        current_tool_call_ids: set[str] = set()
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if isinstance(message, ToolMessage):
+                current_tool_call_ids.add(message.tool_call_id)
+            elif isinstance(message, AIMessage):
+                answered_tool_call_ids[index] = current_tool_call_ids
+                current_tool_call_ids = set()
+
+        message_dicts = [
+            _convert_message_to_dict(
+                message,
+                answered_tool_call_ids=answered_tool_call_ids.get(index),
+            )
+            for index, message in enumerate(messages)
+        ]
         return message_dicts, params
 
     def _messages_for_request(
