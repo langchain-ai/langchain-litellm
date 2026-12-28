@@ -1486,9 +1486,32 @@ def _content_blocks_with_citations(
     return cited.content_blocks
 
 
-register_translator(
-    "litellm", _content_blocks_with_citations, _content_blocks_with_citations
-)
+def _chunk_content_blocks(chunk: AIMessageChunk) -> list[types.ContentBlock]:
+    """A chunk's content_blocks, with its tool calls numbered apart from its text.
+
+    A v1 stream joins blocks that share a number. A provider numbers its calls from 0,
+    as langchain-core does the text, so under that number a call joins the text.
+    """
+    if not chunk.tool_call_chunks or chunk.chunk_position == "last":
+        return _content_blocks_with_citations(chunk)
+    # The copy comes straight back here with no calls, so the branch above parses it.
+    rest = chunk.model_copy(update={"tool_calls": [], "tool_call_chunks": []})
+    return [
+        *rest.content_blocks,
+        *(
+            types.ToolCallChunk(
+                type="tool_call_chunk",
+                id=call["id"],
+                name=call["name"],
+                args=call["args"],
+                index=f"lc_tc_{call['index']}",
+            )
+            for call in chunk.tool_call_chunks
+        ),
+    ]
+
+
+register_translator("litellm", _content_blocks_with_citations, _chunk_content_blocks)
 
 
 def _tool_call_chunk(raw: Any) -> ToolCallChunk:
@@ -1679,10 +1702,10 @@ def _convert_delta_to_message_chunk(
             additional_kwargs=additional_kwargs,
             tool_call_chunks=tool_call_chunks,
             # Only the first chunk carries the label otherwise, and without it core
-            # never shows this chunk's citations: see _content_blocks_with_citations.
+            # builds this chunk's content_blocks itself: see _chunk_content_blocks.
             response_metadata=(
                 {"model_provider": "litellm"}
-                if "annotations" in additional_kwargs
+                if tool_call_chunks or "annotations" in additional_kwargs
                 else {}
             ),
         )
@@ -1868,6 +1891,32 @@ def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
         message_dict["name"] = message.additional_kwargs["name"]
 
     return message_dict
+
+
+def _drop_stream_leftovers(message_dict: dict[str, Any]) -> None:
+    """Drop from the content what a v1 stream leaves in it and providers refuse.
+
+    That is a text block's number, the fields of a tool call joined to it under that
+    number, and the block of a call whose arguments do not parse.
+    """
+    content = message_dict.get("content")
+    if not isinstance(content, list):
+        return
+    kept: list[Any] = []
+    for block in content:
+        kind = _get_field(block, "type")
+        if kind == "text" and "index" in block:
+            kept.append(
+                {
+                    key: value
+                    for key, value in block.items()
+                    if key not in ("index", "id", "name", "args")
+                }
+            )
+        elif kind not in ("tool_call_chunk", "invalid_tool_call"):
+            kept.append(block)
+    # None beside a tool call: litellm writes placeholder text into an empty string.
+    message_dict["content"] = kept or (None if message_dict.get("tool_calls") else "")
 
 
 class ChatLiteLLM(BaseChatModel):
@@ -2343,7 +2392,10 @@ class ChatLiteLLM(BaseChatModel):
         message_dicts: list[dict[str, Any]],
         params: dict[str, Any],
     ) -> tuple[str, str] | None:
-        """Replay what this request may carry back; say how to store its reply's."""
+        """Replay what this request may carry back; say how to store its reply's.
+
+        Then drop what a v1 stream left in the content: see _drop_stream_leftovers.
+        """
         endpoint = self._thinking_endpoint(params)
         _attach_compaction_blocks(
             messages,
@@ -2354,9 +2406,13 @@ class ChatLiteLLM(BaseChatModel):
         legacy = (
             None if endpoint is None else self._thinking_endpoint(params, legacy=True)
         )
-        return _attach_thinking_blocks(
+        binding = _attach_thinking_blocks(
             messages, message_dicts, endpoint, sent_with, legacy=legacy
         )
+        # Last, since a stored digest covers the content that a checkpoint holds.
+        for message_dict in message_dicts:
+            _drop_stream_leftovers(message_dict)
+        return binding
 
     @property
     def _client_params(self) -> dict[str, Any]:
