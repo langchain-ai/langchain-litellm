@@ -1914,11 +1914,11 @@ def _convert_message_to_dict(
     return message_dict
 
 
-def _drop_stream_leftovers(message_dict: dict[str, Any]) -> None:
-    """Drop from the content what a v1 stream leaves in it and providers refuse.
+def _drop_langchain_fields(message_dict: dict[str, Any]) -> None:
+    """Drop from the content what only LangChain reads and some providers refuse.
 
-    That is a text block's number, the fields of a tool call joined to it under that
-    number, and the block of a call whose arguments do not parse.
+    That is a text block's id, index and extras, the fields of a tool call that a v1
+    stream joined to it, and the block of a call whose arguments do not parse.
     """
     content = message_dict.get("content")
     if not isinstance(content, list):
@@ -1926,12 +1926,12 @@ def _drop_stream_leftovers(message_dict: dict[str, Any]) -> None:
     kept: list[Any] = []
     for block in content:
         kind = _get_field(block, "type")
-        if kind == "text" and "index" in block:
+        if kind == "text":
             kept.append(
                 {
                     key: value
                     for key, value in block.items()
-                    if key not in ("index", "id", "name", "args")
+                    if key not in ("id", "index", "extras", "name", "args")
                 }
             )
         elif kind not in ("tool_call_chunk", "invalid_tool_call"):
@@ -2415,7 +2415,7 @@ class ChatLiteLLM(BaseChatModel):
     ) -> tuple[str, str] | None:
         """Replay what this request may carry back; say how to store its reply's.
 
-        Then drop what a v1 stream left in the content: see _drop_stream_leftovers.
+        Then drop the fields that only LangChain reads: see _drop_langchain_fields.
         """
         endpoint = self._thinking_endpoint(params)
         _attach_compaction_blocks(
@@ -2432,7 +2432,7 @@ class ChatLiteLLM(BaseChatModel):
         )
         # Last, since a stored digest covers the content that a checkpoint holds.
         for message_dict in message_dicts:
-            _drop_stream_leftovers(message_dict)
+            _drop_langchain_fields(message_dict)
         return binding
 
     @property
