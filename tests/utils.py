@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import httpx
 import litellm
 import pytest
-from langchain_core.language_models import BaseChatModel
+from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import BaseMessage
 from litellm import Router
 from litellm.completion_extras import responses_api_bridge
@@ -462,17 +462,22 @@ def claude_events(reply: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-async def whole_reply(llm: BaseChatModel, method: str, **kwargs: Any) -> BaseMessage:
-    """The reply to "hi" read through ``method`` with ``kwargs`` on the call, with a
-    stream's chunks merged."""
+async def whole_reply(
+    llm: BaseChatModel,
+    method: str,
+    messages: LanguageModelInput = "hi",
+    **kwargs: Any,
+) -> BaseMessage:
+    """The reply to ``messages`` read through ``method`` with ``kwargs`` on the call,
+    with a stream's chunks merged."""
     if method == "invoke":
-        return llm.invoke("hi", **kwargs)
+        return llm.invoke(messages, **kwargs)
     if method == "ainvoke":
-        return await llm.ainvoke("hi", **kwargs)
+        return await llm.ainvoke(messages, **kwargs)
     if method == "stream":
-        chunks = list(llm.stream("hi", **kwargs))
+        chunks = list(llm.stream(messages, **kwargs))
     else:
-        chunks = [chunk async for chunk in llm.astream("hi", **kwargs)]
+        chunks = [chunk async for chunk in llm.astream(messages, **kwargs)]
     merged = chunks[0]
     for chunk in chunks[1:]:
         merged += chunk
