@@ -2150,7 +2150,9 @@ def test_bind_tools_keeps_a_forced_choice_litellm_sends_beside_adaptive_thinking
     """Thinking passed at bind time counts only as litellm sends it."""
     llm = ChatLiteLLM(model="anthropic/claude-opus-4-7", api_key="fake")
 
-    bound = llm.bind_tools([_dummy_tool], tool_choice="required", **_THINKING_KWARGS)
+    bound = llm.bind_tools(
+        [_dummy_tool], tool_choice="required", thinking=_THINKING_KWARGS["thinking"]
+    )
 
     assert bound.kwargs["tool_choice"] == "required"  # type: ignore[attr-defined]
 
@@ -2918,6 +2920,95 @@ def test_with_structured_output_forces_its_tool_beside_adaptive_thinking(
     assert not [w for w in caught if "Structured output" in str(w.message)]
     bound = structured.first  # type: ignore[attr-defined]
     assert bound.kwargs["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_bind_tools_sets_strict_on_each_converted_tool(strict: bool) -> None:
+    """Providers read ``strict`` from the function, not from the request."""
+    llm = ChatLiteLLM(model="gpt-4o-mini", api_key="fake")
+
+    bound = llm.bind_tools([_dummy_tool, _StructuredResponse], strict=strict)
+
+    kwargs = bound.kwargs  # type: ignore[attr-defined]
+    assert [tool["function"]["strict"] for tool in kwargs["tools"]] == [strict, strict]
+    assert "strict" not in kwargs
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"strict": None}], ids=["unset", "none"])
+def test_bind_tools_leaves_out_an_unset_strict(kwargs: dict[str, Any]) -> None:
+    """Some providers reject the key whatever its value."""
+    llm = ChatLiteLLM(model="gpt-4o-mini", api_key="fake")
+
+    bound = llm.bind_tools([_dummy_tool], **kwargs)
+
+    assert "strict" not in bound.kwargs["tools"][0]["function"]  # type: ignore[attr-defined]
+    assert "strict" not in bound.kwargs  # type: ignore[attr-defined]
+
+
+def test_bind_tools_strict_leaves_ready_made_tools_unchanged() -> None:
+    """A tool already in OpenAI format carries its own ``strict``."""
+    llm = ChatLiteLLM(model="gpt-4o-mini", api_key="fake")
+    tools: list[Any] = [
+        _WEB_SEARCH_FUNCTION,
+        _FLAT_FUNCTION_TOOL,
+        {"type": "web_search"},
+    ]
+
+    bound = llm.bind_tools(tools, strict=True)
+
+    assert bound.kwargs["tools"] == tools  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        _StructuredResponse,
+        {
+            "title": "Answer",
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        },
+    ],
+    ids=["pydantic", "json-schema"],
+)
+@pytest.mark.parametrize("strict", [True, False, None])
+def test_with_structured_output_function_calling_passes_strict(
+    schema: Any, strict: bool | None
+) -> None:
+    """Function calling sends the caller's ``strict``, and none when it is unset."""
+    llm = ChatLiteLLM(model="gpt-4o-mini", api_key="fake")
+
+    structured = llm.with_structured_output(
+        schema, method="function_calling", strict=strict
+    )
+
+    kwargs = structured.first.kwargs  # type: ignore[attr-defined]
+    function = kwargs["tools"][0]["function"]
+    if strict is None:
+        assert "strict" not in function
+    else:
+        assert function["strict"] is strict
+    assert kwargs["tool_choice"] == "required"
+    assert "strict" not in kwargs
+
+
+def test_with_structured_output_keeps_strict_when_it_cannot_force_the_tool() -> None:
+    """Dropping the forced choice beside thinking must not drop ``strict`` too."""
+    llm = ChatLiteLLM(
+        model="anthropic/claude-sonnet-4-5",
+        api_key="fake",
+        model_kwargs=_THINKING_KWARGS,
+    )
+
+    with pytest.warns(UserWarning, match="Structured output via function calling"):
+        structured = llm.with_structured_output(
+            _StructuredResponse, method="function_calling", strict=True
+        )
+
+    kwargs = structured.first.kwargs  # type: ignore[attr-defined]
+    assert kwargs["tools"][0]["function"]["strict"] is True
+    assert kwargs["tool_choice"] is None
 
 
 def test_with_structured_output_include_raw_preserves_raw_for_claude_thinking() -> None:
